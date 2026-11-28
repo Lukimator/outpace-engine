@@ -114,6 +114,25 @@ def _within(path, directory):
     return path == directory or path.startswith(directory.rstrip('/') + '/')
 
 
+def _resolution_paths(path, limit=40):
+    """Every absolute pathname the kernel walks to reach `path`, symlink hops included."""
+    paths = {os.path.realpath(path)}
+    current = os.path.normpath(os.path.abspath(path))
+    for _ in range(limit):
+        paths.add(current)
+        parts = current.split('/')[1:]
+        prefix = ''
+        for index, part in enumerate(parts):
+            prefix += '/' + part
+            if os.path.islink(prefix):
+                target = os.path.join(os.path.dirname(prefix), os.readlink(prefix))
+                current = os.path.normpath(os.path.join(target, *parts[index + 1:]))
+                break
+        else:
+            return paths
+    raise ValueError('hidden_paths')
+
+
 def hidden_paths(extra=(), protected=()):
     """Return the fixed hidden directories plus validated operator additions.
 
@@ -122,14 +141,15 @@ def hidden_paths(extra=(), protected=()):
     Each addition must be a canonical absolute directory that neither overlaps the
     fixed set or another addition nor contains a path the namespace still needs:
     `protected` (the artifacts), the bootstrap, the interpreter and its standard
-    library, and the namespace tools.
+    library, and the namespace tools, by invocation pathname and every symlink hop.
     """
     extra = list(extra)
     if len(extra) > MAX_OPERATOR_HIDDEN:
         raise ValueError('hidden_paths')
     chosen = list(HIDDEN_PATHS)
-    needed = [os.path.realpath(p) for p in (*protected, BOOTSTRAP, sys.executable,
-                                            os.path.dirname(os.__file__), *NAMESPACE_TOOLS)]
+    needed = [walked for p in (*protected, BOOTSTRAP, sys.executable,
+                               os.path.dirname(os.__file__), *NAMESPACE_TOOLS)
+              for walked in _resolution_paths(p)]
     for path in extra:
         if (type(path) is not str or not path.startswith('/') or path == '/'
                 or os.path.normpath(path) != path or os.path.realpath(path) != path

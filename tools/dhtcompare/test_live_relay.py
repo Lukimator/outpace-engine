@@ -279,6 +279,12 @@ class OperatorHiddenPathTests(unittest.TestCase):
         (self.root / 'a').mkdir(); (self.root / 'b').mkdir(); (self.root / 'a' / 'inner').mkdir()
         (self.root / 'file').write_text('')
         (self.root / 'link').symlink_to(self.root / 'a')
+        (self.root / 'fixed' / 'sub').mkdir(parents=True)
+        # A synthetic fixed set keeps these cases independent of where the checkout lives.
+        self.fixed = (str(self.root / 'fixed'),)
+        patcher = mock.patch.object(live, 'HIDDEN_PATHS', self.fixed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.scratch.cleanup()
@@ -293,7 +299,8 @@ class OperatorHiddenPathTests(unittest.TestCase):
     def test_invalid_additions_are_refused(self):
         a = str(self.root / 'a')
         cases = ['relative', '/', a + '/', a + '/../a', '/' + a, str(self.root / 'link'),
-                 str(self.root / 'file'), str(self.root / 'missing'), '/run/user', '/var',
+                 str(self.root / 'file'), str(self.root / 'missing'), str(self.root / 'fixed' / 'sub'),
+                 str(self.root),
                  str(Path(live.BOOTSTRAP).parent), str(Path(live.sys.executable).resolve().parent), 7]
         for path in cases:
             with self.subTest(path=path), self.assertRaises(ValueError):
@@ -312,6 +319,13 @@ class OperatorHiddenPathTests(unittest.TestCase):
         self.assertEqual(live.hidden_paths([str(self.root / 'b')], protected=(artifact,))[-1],
                          str(self.root / 'b'))
 
+    def test_a_directory_on_an_artifact_symlink_path_is_refused(self):
+        (self.root / 'b' / 'worker').symlink_to(self.root / 'a' / 'inner' / 'real')
+        artifact = self.root / 'b' / 'worker'
+        for directory in ('a', 'b'):
+            with self.subTest(directory=directory), self.assertRaises(ValueError):
+                live.hidden_paths([str(self.root / directory)], protected=(artifact,))
+
     def test_the_count_is_bounded(self):
         directories = []
         for index in range(live.MAX_OPERATOR_HIDDEN + 1):
@@ -323,8 +337,14 @@ class OperatorHiddenPathTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             live.hidden_paths(directories)
 
+    def test_additions_under_the_real_fixed_set_are_refused(self):
+        with mock.patch.object(live, 'HIDDEN_PATHS', ('/run', '/var/run', '/tmp')):
+            for path in ('/var', '/'):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    live.hidden_paths([path])
+
     def test_admission_counts_against_the_extended_set(self):
-        hidden = (*live.HIDDEN_PATHS, '/srv/ipc')
+        hidden = ('/run', '/var/run', '/tmp', '/srv/ipc')
         with mock.patch.object(live, 'bound_unix_paths', lambda: ['/srv/ipc/a', '/srv/ipcx', '/run/b']):
             self.assertEqual(live_block.uncovered_listeners(), 2)
             self.assertEqual(live_block.uncovered_listeners(hidden), 1)
