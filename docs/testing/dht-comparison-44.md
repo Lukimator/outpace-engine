@@ -17,7 +17,8 @@ and the limits of what was measured.
 > query's 1.5-second slot timeout passes. Because the walk now queries at network
 > speed, it also stops asking new nodes after 256 lookup queries, so one walk sends at
 > most 264 queries including the dead-end recovery round. The measurements in this
-> document describe the walk before that change.
+> document describe the walk before that change, except
+> [After #384](#after-384-one-live-block).
 
 ## Candidates
 
@@ -195,6 +196,37 @@ semantics but gets faster. Two concrete options:
 Validate the change through the same offline qualification and one matched live block
 against this baseline. The libraries' sub-second first peer shows the network allows it.
 The custom walk's 24 datagrams show that the conservative footprint is worth keeping.
+
+## After #384: one live block
+
+One block was run as root after the pacing change, with the same harness and
+boundary. It used release builds from `main` at 1f9a2293 and the harness with the
+operator `--hide` directories from #566. It ran on a development workstation, not
+the validation host, and egress went straight through a LAN gateway with no VPN
+exit. IPv6 was disabled for the block only. The block completed in 13.8 seconds:
+every arm produced a valid record with confirmed cleanup, relay and nftables counts
+agreed, and there were no denied or unsolicited datagrams and no kernel drops.
+
+| | custom | mainline | n0-mainline |
+|---|---|---|---|
+| Peers found (target 8) | 4 | 0 | 0 |
+| Time to first peer | 0.77 s | none | none |
+| Lookup elapsed | 8.35 s, frontier exhausted | 2.75 s, exhausted | 2.00 s, exhausted |
+| Datagrams sent | 83 | 531 | 254 |
+| Bytes sent | 8,632 | 49,245 | 28,348 |
+| Unique endpoints contacted | 83 | 261 | 250 |
+| Endpoints that had not replied by teardown | 38 | 68 | 63 |
+| Peak threads / `VmHWM`, sampled | 2 / 9.5 MiB | 2 / 4.4 MiB | 1 / 4.1 MiB |
+
+The target swarm was sparse, so no arm reached 8 peers and only the custom walk
+found any. Its first peer arrived in 0.77 seconds, against 4.56 seconds before the
+change. That is in the 0.64 to 0.96 seconds range the libraries reached in the
+original block. The walk used 83 lookup queries, well under the 256-query cap, and
+still sent far fewer datagrams than either library.
+
+This is not a strict match for the original block: the target, host and egress
+differ, and it is one observation. It shows that the per-round floor is gone. It
+does not rank the libraries on this swarm.
 
 ## Limits of this evidence
 
