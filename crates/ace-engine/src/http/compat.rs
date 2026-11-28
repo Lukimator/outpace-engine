@@ -1126,7 +1126,16 @@ pub(super) async fn resolve_ace_selection(
         && !s.peer_policy.is_private()
         && !known_swarm(&selection.playback_id)
     {
-        let lookup = ace_swarm::resolve::resolve_infohash_via_catalog(&selection.playback_id).await;
+        // Bounded: a slow or unreachable catalog must not delay a normal start. On timeout the
+        // usual path resolves the infohash itself when playback opens.
+        let lookup = tokio::time::timeout(
+            HLS_ORIGIN_CHECK_TIMEOUT,
+            ace_swarm::resolve::resolve_infohash_via_catalog(&selection.playback_id),
+        )
+        .await
+        .unwrap_or(Err(ace_swarm::resolve::ResolveError::Catalog(
+            "hls-origin check timed out",
+        )));
         if let Ok(info) = &lookup {
             // A plain swarm: keep the verified descriptor so playback does not ask the catalog
             // again, and skip this check for the same infohash for a while.
@@ -1200,6 +1209,8 @@ pub(super) async fn ace_hls_as_ts_ctl(Path(token): Path<String>) -> Response {
 
 /// Infohashes the catalog recently confirmed as plain swarms, so a client zapping back and
 /// forth does not pay the up-front HLS-origin check each time. Bounded and short-lived.
+/// The up-front HLS-origin catalog check gives up after this long (it answers in about 0.4 s).
+const HLS_ORIGIN_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 const KNOWN_SWARM_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const KNOWN_SWARM_MAX: usize = 256;
 
