@@ -426,10 +426,7 @@ async fn direct_media_stream_request(
         .body(Body::empty())
         .map_err(|error| error.to_string())?;
     crate::ace_provider::with_catalog_fetch_for_test(fetch, async move {
-        let response = app
-            .oneshot(request)
-            .await
-            .map_err(|error| error.to_string())?;
+        let Ok(response) = app.oneshot(request).await;
         if response.status() != StatusCode::OK {
             return Err(format!(
                 "unexpected direct response status: {}",
@@ -458,10 +455,7 @@ async fn direct_response_headers(
         .body(Body::empty())
         .map_err(|error| error.to_string())?;
     crate::ace_provider::with_catalog_fetch_for_test(fetch, async move {
-        let response = app
-            .oneshot(request)
-            .await
-            .map_err(|error| error.to_string())?;
+        let Ok(response) = app.oneshot(request).await;
         let status = response.status();
         let content_type = response.headers()[header::CONTENT_TYPE]
             .to_str()
@@ -482,10 +476,7 @@ async fn json_request(
         .body(Body::empty())
         .map_err(|error| error.to_string())?;
     crate::ace_provider::with_catalog_fetch_for_test(fetch, async move {
-        let response = app
-            .oneshot(request)
-            .await
-            .map_err(|error| error.to_string())?;
+        let Ok(response) = app.oneshot(request).await;
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
@@ -1274,10 +1265,7 @@ async fn compat_catalog_cold_direct_open_fetches_once() {
     let mut request_task = tokio::spawn(crate::ace_provider::with_catalog_fetch_for_test(
         fetch,
         async move {
-            let response = router(state)
-                .oneshot(request)
-                .await
-                .map_err(|e| e.to_string())?;
+            let Ok(response) = router(state).oneshot(request).await;
             if response.status() != StatusCode::OK {
                 return Err(format!(
                     "unexpected direct response status: {}",
