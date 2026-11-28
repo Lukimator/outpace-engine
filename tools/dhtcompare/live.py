@@ -32,6 +32,8 @@ SETPRIV = '/usr/bin/setpriv'
 # Every directory known to hold host UNIX sockets on the qualified hosts; any other
 # bound path the supervisor can see must be unreachable inside the namespace.
 HIDDEN_PATHS = ('/run', '/var/run', '/tmp', '/var/tmp', '/var/spool', '/dev/shm')
+MAX_OPERATOR_HIDDEN = 8
+NAMESPACE_TOOLS = (UNSHARE, SETPRIV, '/usr/bin/ip', '/usr/sbin/nft')
 MAX_LISTENERS = 1024
 UNPRIVILEGED_ID = 65534
 BOOTSTRAP = Path(__file__).resolve().with_name('live_bootstrap.py')
@@ -108,6 +110,71 @@ def launcher_identity(*, euid=None, uid_map='/proc/self/uid_map', gid_map='/proc
     raise ValueError('root_equivalent_launch')
 
 
+def _within(path, directory):
+    return path == directory or path.startswith(directory.rstrip('/') + '/')
+
+
+def _resolution_paths(path, limit=40):
+    """Every absolute pathname the kernel walks to reach `path`, in traversal order.
+
+    Components resolve left to right; a symlink splices its target in front of the
+    remaining components, and `..` steps up from the already-resolved directory, so
+    no directory the kernel must cross is skipped.
+    """
+    path = os.fspath(path)
+    pending = (path if path.startswith('/') else os.path.join(os.getcwd(), path)).split('/')
+    resolved, walked, hops = '/', {os.path.realpath(path)}, 0
+    while pending:
+        part = pending.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            resolved = os.path.dirname(resolved)
+            continue
+        candidate = os.path.join(resolved, part)
+        walked.add(candidate)
+        if os.path.islink(candidate):
+            hops += 1
+            if hops > limit:
+                raise ValueError('hidden_paths')
+            target = os.readlink(candidate)
+            if target.startswith('/'):
+                resolved = '/'
+            pending = target.split('/') + pending
+        else:
+            resolved = candidate
+    walked.add(resolved)
+    return walked
+
+
+def hidden_paths(extra=(), protected=()):
+    """Return the fixed hidden directories plus validated operator additions.
+
+    Hiding more only narrows what a worker can see, so additions never relax the
+    boundary; they let a host with sockets in other directories pass admission.
+    Each addition must be a canonical absolute directory that neither overlaps the
+    fixed set or another addition nor contains a path the namespace still needs:
+    `protected` (the artifacts), the bootstrap, the interpreter and its standard
+    library, and the namespace tools, by invocation pathname and every symlink hop.
+    """
+    extra = list(extra)
+    if len(extra) > MAX_OPERATOR_HIDDEN:
+        raise ValueError('hidden_paths')
+    chosen = list(HIDDEN_PATHS)
+    needed = [walked for p in (*protected, BOOTSTRAP, sys.executable,
+                               os.path.dirname(os.__file__), *NAMESPACE_TOOLS)
+              for walked in _resolution_paths(p)]
+    for path in extra:
+        if (type(path) is not str or not path.startswith('/') or path == '/'
+                or os.path.normpath(path) != path or os.path.realpath(path) != path
+                or not os.path.isdir(path)
+                or any(_within(path, h) or _within(h, path) for h in chosen)
+                or any(_within(n, path) for n in needed)):
+            raise ValueError('hidden_paths')
+        chosen.append(path)
+    return tuple(chosen)
+
+
 def bound_unix_paths(listing='/proc/net/unix'):
     """Absolute filesystem paths of UNIX sockets visible in this network namespace."""
     paths = set()
@@ -122,16 +189,16 @@ def bound_unix_paths(listing='/proc/net/unix'):
     return sorted(paths)
 
 
-def _config():
+def _config(hidden):
     return json.dumps({
         'ruleset': live_policy.nft_ruleset(), 'worker_device': live_policy.WORKER_DEVICE,
         'relay_device': live_policy.RELAY_DEVICE, 'worker_address': live_policy.WORKER_ADDRESS,
         'gateway_address': live_policy.GATEWAY_ADDRESS, 'prefix': live_policy.PREFIX_LENGTH,
-        'hidden_paths': list(HIDDEN_PATHS), 'listeners': bound_unix_paths(),
+        'hidden_paths': list(hidden), 'listeners': bound_unix_paths(),
     }).encode()
 
 
-def validate_attestation(attestation):
+def validate_attestation(attestation, hidden=HIDDEN_PATHS):
     """Accept only the fixed inner topology and an unused policy; return (worker, relay) MACs."""
     worker, relay = live_policy.WORKER_DEVICE, live_policy.RELAY_DEVICE
     try:
@@ -165,7 +232,7 @@ def validate_attestation(attestation):
             raise ValueError
         filesystem = attestation['filesystem']
         if (filesystem['root_readonly'] is not True or filesystem['reachable_listeners'] != 0
-                or set(filesystem['hidden']) != set(HIDDEN_PATHS)
+                or set(filesystem['hidden']) != set(hidden)
                 or any(state not in ('empty', 'absent', 'link') for state in filesystem['hidden'].values())):
             raise ValueError
         return macs[0], macs[1]
@@ -188,13 +255,14 @@ def _inner_report(final):
     return report
 
 
-def run_live(argv, *, timeout, env, open_outer, prefix_cap=65536, host_events=None):
+def run_live(argv, *, timeout, env, open_outer, prefix_cap=65536, host_events=None,
+             hidden=HIDDEN_PATHS):
     """Run one argv inside a fresh default-deny live namespace and relay its UDP.
 
     `open_outer` returns one nonblocking root-namespace UDP socket per inner socket.
     `host_events` is a caller-owned address-change subscription; without one, the run
     subscribes after attestation. The timeout must leave the caller 2.1 seconds of
-    cleanup reserve.
+    cleanup reserve. `hidden` is the directory set from `hidden_paths()`.
     """
     owned_events = None
     if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
@@ -233,7 +301,7 @@ def run_live(argv, *, timeout, env, open_outer, prefix_cap=65536, host_events=No
             pass
 
     try:
-        config = _config()
+        config = _config(hidden)
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 start_new_session=True, env=env, close_fds=True,
@@ -279,7 +347,7 @@ def run_live(argv, *, timeout, env, open_outer, prefix_cap=65536, host_events=No
                         try:
                             if packet is None:
                                 raise ValueError
-                            worker_mac, gateway_mac = validate_attestation(json.loads(message))
+                            worker_mac, gateway_mac = validate_attestation(json.loads(message), hidden)
                         except ValueError:
                             if packet is not None:
                                 packet.close()
@@ -374,7 +442,8 @@ def worker_environment(role, target, seeds):
             PREFIX + 'TARGET': target, PREFIX + 'SEEDS': seeds}
 
 
-def run_live_worker(role, artifact, *, target, seeds, deadline, open_outer, host_events=None):
+def run_live_worker(role, artifact, *, target, seeds, deadline, open_outer, host_events=None,
+                    hidden=HIDDEN_PATHS):
     """Run one pinned candidate through the live boundary within a 30-second envelope.
 
     Seeds must be one to four unique permitted global IPv4 endpoints. Identity-bearing
@@ -398,7 +467,7 @@ def run_live_worker(role, artifact, *, target, seeds, deadline, open_outer, host
     env = {'LC_ALL': 'C', **worker_environment(role, target, seeds)}
     start = time.monotonic()
     result = run_live(worker_argv(role, artifact), timeout=27.8, env=env, open_outer=open_outer,
-                      host_events=host_events)
+                      host_events=host_events, hidden=hidden)
     elapsed = time.monotonic() - start
     if time.monotonic() > deadline:
         raise LiveWorkerError('live_worker_deadline', result)

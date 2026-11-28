@@ -318,9 +318,25 @@ reads the registry. It runs these steps:
    and refuse admission if any bound UNIX socket path lies outside the hidden
    directories. Relative and other-namespace socket paths are invisible to this
    check and rely on the hidden directory list.
+
+   A host can have bound sockets in other directories, such as a package
+   manager's gpg-agent or desktop-session IPC. Pass `--hide DIR` once for each
+   such directory, up to eight. Each one is covered with an empty tmpfs in
+   every worker namespace and included in the attestation the worker
+   namespace must report, alongside the fixed directories. Hiding more only
+   narrows what a worker can see. A directory must be canonical and absolute.
+   It must not overlap a fixed directory or another `--hide` directory, and it
+   must not contain an artifact, the bootstrap, the interpreter or its standard
+   library, or the namespace tools. Otherwise the block refuses to start. The
+   report records how many directories were added, not which ones.
 4. Run custom, mainline and n0 within one 135-second deadline, without retries.
    No arm starts unless all three still fit.
 5. Re-check the digests and write a private numeric report with mode-0600 captures.
+
+Workers launch as uid 65534, so that id must be able to read the artifacts, this
+directory's scripts and every parent directory. A checkout under a mode-0700 home
+directory fails that test, so copy them to a world-readable, root-owned directory
+first.
 
 Two host preconditions cannot be verified from inside the validation host, so the
 operator checks them from the initial namespace before each block:

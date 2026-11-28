@@ -172,14 +172,15 @@ def host_global_addresses(exempt=frozenset()):
                for entry in entries for info in entry.get('addr_info', ()))
 
 
-def uncovered_listeners():
+def uncovered_listeners(hidden=live.HIDDEN_PATHS):
     """Count bound UNIX socket paths outside the directories each worker namespace hides."""
-    return sum(not any(path.startswith(hidden + '/') for hidden in live.HIDDEN_PATHS)
+    return sum(not any(path.startswith(directory + '/') for directory in hidden)
                for path in live.bound_unix_paths())
 
 
 def run_block(artifacts, *, content_id, egress_device, output, resolver_port=6878,
-              bootstrap=BOOTSTRAP, open_outer=None, local_exemptions=frozenset()):
+              bootstrap=BOOTSTRAP, open_outer=None, local_exemptions=frozenset(),
+              hidden=live.HIDDEN_PATHS):
     """`local_exemptions` names synthetic host addresses for offline qualification only."""
     start = time.monotonic(); deadline = start + BLOCK_SECONDS
     output = Path(output)
@@ -187,7 +188,8 @@ def run_block(artifacts, *, content_id, egress_device, output, resolver_port=687
     open_outer = open_outer or (lambda: egress_socket(egress_device))
     report = {'schema': 'dht-live-block-v1', 'order': list(ORDER), 'arms': [],
               'artifacts': {role: artifacts[role].sha256 for role in ('custom', 'upstream')},
-              'egress_device': egress_device, 'verdict': 'inconclusive', 'reason': None}
+              'egress_device': egress_device, 'verdict': 'inconclusive', 'reason': None,
+              'operator_hidden_paths': len(hidden) - len(live.HIDDEN_PATHS)}
     monitor = None
     try:
         for artifact in artifacts.values():
@@ -216,7 +218,7 @@ def run_block(artifacts, *, content_id, egress_device, output, resolver_port=687
         report['seed_count'] = len(seeds)
         if not seeds:
             raise Inconclusive('no_bootstrap_seed')
-        report['uncovered_listeners'] = uncovered_listeners()
+        report['uncovered_listeners'] = uncovered_listeners(hidden)
         if report['uncovered_listeners']:
             raise Inconclusive('listener_inventory')
         if deadline - time.monotonic() < len(ORDER) * ARM_RESERVE + POSTFLIGHT_RESERVE:
@@ -234,7 +236,7 @@ def run_block(artifacts, *, content_id, egress_device, output, resolver_port=687
                 observation = live.run_live_worker(
                     role, artifact, target=target, seeds=','.join(seeds),
                     deadline=time.monotonic() + ARM_RESERVE, open_outer=open_outer,
-                    host_events=monitor)
+                    host_events=monitor, hidden=hidden)
                 result, arm['record'], arm['status'] = observation.result, observation.record, 'complete'
                 arm['parent_elapsed_seconds'] = observation.elapsed
             except live.LiveWorkerError as error:
@@ -283,7 +285,14 @@ def main(argv=None):
     parser.add_argument('--upstream-sha256', required=True)
     parser.add_argument('--egress-device', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--hide', action='append', default=[], metavar='DIR',
+                        help='also cover DIR with an empty tmpfs in every worker namespace')
     args = parser.parse_args(argv)
+    try:
+        hidden = live.hidden_paths(args.hide, protected=(args.custom, args.upstream))
+    except ValueError:
+        print('dht live block: invalid --hide directory', file=sys.stderr)
+        return 2
     try:
         payload = json.loads(sys.stdin.read(4096))
         content_id = payload['content_id'] if type(payload) is dict and set(payload) == {'content_id'} else None
@@ -296,7 +305,7 @@ def main(argv=None):
     artifacts = {'custom': Artifact(args.custom, args.custom_sha256),
                  'upstream': Artifact(args.upstream, args.upstream_sha256)}
     report = run_block(artifacts, content_id=content_id, egress_device=args.egress_device,
-                       output=args.output)
+                       output=args.output, hidden=hidden)
     print(f"dht live block: {report['verdict']} ({report['reason'] or 'ok'})", file=sys.stderr)
     return {'complete': 0, 'failed': 1}.get(report['verdict'], 2)
 

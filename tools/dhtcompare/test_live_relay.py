@@ -269,6 +269,118 @@ class ListenerInventoryTests(unittest.TestCase):
             live.bound_unix_paths = original
 
 
+class OperatorHiddenPathTests(unittest.TestCase):
+    """Operator additions to the hidden set only add canonical, non-overlapping directories."""
+
+    def setUp(self):
+        here = Path(__file__).resolve().parent
+        self.scratch = tempfile.TemporaryDirectory(dir=here)
+        self.root = Path(self.scratch.name)
+        (self.root / 'a').mkdir(); (self.root / 'b').mkdir(); (self.root / 'a' / 'inner').mkdir()
+        (self.root / 'file').write_text('')
+        (self.root / 'link').symlink_to(self.root / 'a')
+        (self.root / 'fixed' / 'sub').mkdir(parents=True)
+        # A synthetic fixed set keeps these cases independent of where the checkout lives.
+        self.fixed = (str(self.root / 'fixed'),)
+        patcher = mock.patch.object(live, 'HIDDEN_PATHS', self.fixed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.scratch.cleanup()
+
+    def test_no_additions_keep_the_fixed_set(self):
+        self.assertEqual(live.hidden_paths(), live.HIDDEN_PATHS)
+
+    def test_canonical_directories_are_appended(self):
+        a, b = str(self.root / 'a'), str(self.root / 'b')
+        self.assertEqual(live.hidden_paths([a, b]), (*live.HIDDEN_PATHS, a, b))
+
+    def test_invalid_additions_are_refused(self):
+        a = str(self.root / 'a')
+        cases = ['relative', '/', a + '/', a + '/../a', '/' + a, str(self.root / 'link'),
+                 str(self.root / 'file'), str(self.root / 'missing'), str(self.root / 'fixed' / 'sub'),
+                 str(self.root),
+                 str(Path(live.BOOTSTRAP).parent), str(Path(live.sys.executable).resolve().parent), 7]
+        for path in cases:
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                live.hidden_paths([path])
+
+    def test_overlapping_additions_are_refused(self):
+        a = str(self.root / 'a')
+        for pair in ([a, a], [a, a + '/inner'], [a + '/inner', a]):
+            with self.subTest(pair=pair), self.assertRaises(ValueError):
+                live.hidden_paths(pair)
+
+    def test_a_directory_holding_an_artifact_is_refused(self):
+        artifact = self.root / 'a' / 'inner' / 'worker'
+        with self.assertRaises(ValueError):
+            live.hidden_paths([str(self.root / 'a')], protected=(artifact,))
+        self.assertEqual(live.hidden_paths([str(self.root / 'b')], protected=(artifact,))[-1],
+                         str(self.root / 'b'))
+
+    def test_a_directory_on_an_artifact_symlink_path_is_refused(self):
+        (self.root / 'b' / 'worker').symlink_to(self.root / 'a' / 'inner' / 'real')
+        artifact = self.root / 'b' / 'worker'
+        for directory in ('a', 'b'):
+            with self.subTest(directory=directory), self.assertRaises(ValueError):
+                live.hidden_paths([str(self.root / directory)], protected=(artifact,))
+
+    def test_a_directory_crossed_before_a_dotdot_is_refused(self):
+        # The kernel follows `t/link` before applying `..`; lexical folding would skip `t`.
+        (self.root / 'x' / 'deep' / 'one').mkdir(parents=True)
+        (self.root / 'x' / 'bin').mkdir()
+        (self.root / 't').mkdir()
+        (self.root / 't' / 'link').symlink_to(self.root / 'x' / 'deep' / 'one')
+        (self.root / 'b' / 'worker').symlink_to(f'{self.root}/t/link/../../bin/worker')
+        walked = live._resolution_paths(self.root / 'b' / 'worker')
+        self.assertIn(str(self.root / 'x' / 'bin' / 'worker'), walked)
+        self.assertNotIn(str(self.root / 'bin' / 'worker'), walked)
+        for directory in ('t', 'x', 'b'):
+            with self.subTest(directory=directory), self.assertRaises(ValueError):
+                live.hidden_paths([str(self.root / directory)], protected=(self.root / 'b' / 'worker',))
+        self.assertEqual(live.hidden_paths([str(self.root / 'a')], protected=(self.root / 'b' / 'worker',))[-1],
+                         str(self.root / 'a'))
+
+    def test_a_symlink_loop_is_refused(self):
+        (self.root / 'b' / 'loop').symlink_to(self.root / 'b' / 'loop')
+        with self.assertRaises(ValueError):
+            live.hidden_paths([str(self.root / 'a')], protected=(self.root / 'b' / 'loop',))
+
+    def test_the_count_is_bounded(self):
+        directories = []
+        for index in range(live.MAX_OPERATOR_HIDDEN + 1):
+            directory = self.root / f'd{index}'
+            directory.mkdir()
+            directories.append(str(directory))
+        self.assertEqual(len(live.hidden_paths(directories[:-1])),
+                         len(live.HIDDEN_PATHS) + live.MAX_OPERATOR_HIDDEN)
+        with self.assertRaises(ValueError):
+            live.hidden_paths(directories)
+
+    def test_additions_under_the_real_fixed_set_are_refused(self):
+        with mock.patch.object(live, 'HIDDEN_PATHS', ('/run', '/var/run', '/tmp')):
+            for path in ('/var', '/'):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    live.hidden_paths([path])
+
+    def test_admission_counts_against_the_extended_set(self):
+        hidden = ('/run', '/var/run', '/tmp', '/srv/ipc')
+        with mock.patch.object(live, 'bound_unix_paths', lambda: ['/srv/ipc/a', '/srv/ipcx', '/run/b']):
+            self.assertEqual(live_block.uncovered_listeners(), 2)
+            self.assertEqual(live_block.uncovered_listeners(hidden), 1)
+
+    def test_an_invalid_hide_argument_stops_before_reading_input(self):
+        argv = ['--custom', '/x', '--custom-sha256', '0' * 64, '--upstream', '/y',
+                '--upstream-sha256', '0' * 64, '--egress-device', 'eth0',
+                '--output', str(self.root / 'out'), '--hide', 'relative']
+        with mock.patch.object(live_block.sys, 'stdin') as stdin, \
+                mock.patch.object(live_block, 'run_block') as run_block:
+            self.assertEqual(live_block.main(argv), 2)
+        stdin.read.assert_not_called()
+        run_block.assert_not_called()
+
+
 class FakeEvents:
     def __init__(self, messages):
         self.messages = messages
@@ -310,20 +422,23 @@ class HostChangeTests(unittest.TestCase):
 class BlockHostChangeTests(unittest.TestCase):
     """The block subscribes before its address check and drains changes before every arm."""
 
-    def run_block(self, *, on_check=lambda events: None, on_arm=lambda events: None):
+    def run_block(self, *, on_check=lambda events: None, on_arm=lambda events: None,
+                  hidden=live.HIDDEN_PATHS):
         events = FakeEvents([])
         artifact = types.SimpleNamespace(verify=lambda: None, sha256='0' * 64)
         result = types.SimpleNamespace(exit_code=0, timed_out=False, cleanup_complete=True, truncated=False,
                                        attested=True, denial=None, stdout_bytes=0, stderr_bytes=0,
                                        stdout=b'', stderr=b'', boundary=None, inner=None)
         arms = []
+        expected_hidden = hidden
 
         def check(exempt):
             on_check(events)
             return 0
 
-        def worker(role, *args, host_events, **kwargs):
+        def worker(role, *args, host_events, hidden, **kwargs):
             self.assertIs(host_events, events)
+            self.assertEqual(hidden, expected_hidden)
             arms.append(role)
             on_arm(events)
             return types.SimpleNamespace(result=result, record={}, elapsed=1.0)
@@ -334,17 +449,24 @@ class BlockHostChangeTests(unittest.TestCase):
                 mock.patch.object(live_block, 'host_global_addresses', check), \
                 mock.patch.object(live_block, 'resolve_target', lambda *a: ('0123456789abcdef' * 2 + '01234567', True)), \
                 mock.patch.object(live_block, 'resolve_seeds', lambda *a: (['11.0.0.2:6881'], 0)), \
-                mock.patch.object(live_block, 'uncovered_listeners', lambda: 0), \
+                mock.patch.object(live_block, 'uncovered_listeners',
+                                  lambda given: self.assertEqual(given, expected_hidden) or 0), \
                 mock.patch.object(live, 'run_live_worker', worker):
             report = live_block.run_block({'custom': artifact, 'upstream': artifact},
                                           content_id='0123456789abcdef0123456789abcdef01234567',
-                                          egress_device='dhtq0', output=Path(directory) / 'block')
+                                          egress_device='dhtq0', output=Path(directory) / 'block',
+                                          hidden=hidden)
         self.assertTrue(events.closed)
         return report, arms
 
     def test_unchanged_host_completes_all_arms(self):
         report, arms = self.run_block()
         self.assertEqual((report['verdict'], arms), ('complete', ['custom', 'mainline', 'n0']))
+
+    def test_operator_hidden_paths_reach_admission_and_every_arm(self):
+        hidden = (*live.HIDDEN_PATHS, '/srv/ipc')
+        report, arms = self.run_block(hidden=hidden)
+        self.assertEqual((report['verdict'], report['operator_hidden_paths'], len(arms)), ('complete', 1, 3))
 
     def test_change_during_the_address_check_prevents_every_arm(self):
         report, arms = self.run_block(on_check=lambda events: events.messages.append(b'newaddr'))
