@@ -115,22 +115,36 @@ def _within(path, directory):
 
 
 def _resolution_paths(path, limit=40):
-    """Every absolute pathname the kernel walks to reach `path`, symlink hops included."""
-    paths = {os.path.realpath(path)}
-    current = os.path.normpath(os.path.abspath(path))
-    for _ in range(limit):
-        paths.add(current)
-        parts = current.split('/')[1:]
-        prefix = ''
-        for index, part in enumerate(parts):
-            prefix += '/' + part
-            if os.path.islink(prefix):
-                target = os.path.join(os.path.dirname(prefix), os.readlink(prefix))
-                current = os.path.normpath(os.path.join(target, *parts[index + 1:]))
-                break
+    """Every absolute pathname the kernel walks to reach `path`, in traversal order.
+
+    Components resolve left to right; a symlink splices its target in front of the
+    remaining components, and `..` steps up from the already-resolved directory, so
+    no directory the kernel must cross is skipped.
+    """
+    path = os.fspath(path)
+    pending = (path if path.startswith('/') else os.path.join(os.getcwd(), path)).split('/')
+    resolved, walked, hops = '/', {os.path.realpath(path)}, 0
+    while pending:
+        part = pending.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            resolved = os.path.dirname(resolved)
+            continue
+        candidate = os.path.join(resolved, part)
+        walked.add(candidate)
+        if os.path.islink(candidate):
+            hops += 1
+            if hops > limit:
+                raise ValueError('hidden_paths')
+            target = os.readlink(candidate)
+            if target.startswith('/'):
+                resolved = '/'
+            pending = target.split('/') + pending
         else:
-            return paths
-    raise ValueError('hidden_paths')
+            resolved = candidate
+    walked.add(resolved)
+    return walked
 
 
 def hidden_paths(extra=(), protected=()):

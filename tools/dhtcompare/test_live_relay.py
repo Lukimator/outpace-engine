@@ -326,6 +326,27 @@ class OperatorHiddenPathTests(unittest.TestCase):
             with self.subTest(directory=directory), self.assertRaises(ValueError):
                 live.hidden_paths([str(self.root / directory)], protected=(artifact,))
 
+    def test_a_directory_crossed_before_a_dotdot_is_refused(self):
+        # The kernel follows `t/link` before applying `..`; lexical folding would skip `t`.
+        (self.root / 'x' / 'deep' / 'one').mkdir(parents=True)
+        (self.root / 'x' / 'bin').mkdir()
+        (self.root / 't').mkdir()
+        (self.root / 't' / 'link').symlink_to(self.root / 'x' / 'deep' / 'one')
+        (self.root / 'b' / 'worker').symlink_to(f'{self.root}/t/link/../../bin/worker')
+        walked = live._resolution_paths(self.root / 'b' / 'worker')
+        self.assertIn(str(self.root / 'x' / 'bin' / 'worker'), walked)
+        self.assertNotIn(str(self.root / 'bin' / 'worker'), walked)
+        for directory in ('t', 'x', 'b'):
+            with self.subTest(directory=directory), self.assertRaises(ValueError):
+                live.hidden_paths([str(self.root / directory)], protected=(self.root / 'b' / 'worker',))
+        self.assertEqual(live.hidden_paths([str(self.root / 'a')], protected=(self.root / 'b' / 'worker',))[-1],
+                         str(self.root / 'a'))
+
+    def test_a_symlink_loop_is_refused(self):
+        (self.root / 'b' / 'loop').symlink_to(self.root / 'b' / 'loop')
+        with self.assertRaises(ValueError):
+            live.hidden_paths([str(self.root / 'a')], protected=(self.root / 'b' / 'loop',))
+
     def test_the_count_is_bounded(self):
         directories = []
         for index in range(live.MAX_OPERATOR_HIDDEN + 1):
