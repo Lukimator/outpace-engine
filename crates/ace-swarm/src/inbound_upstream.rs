@@ -172,4 +172,34 @@ mod tests {
         let (o, _c3) = tcp_offer().await;
         assert!(offer(&ih, o).is_err());
     }
+
+    #[test]
+    fn the_floor_follows_the_pool_and_goes_away_with_it() {
+        let ih = [0x52u8; 20];
+        assert_eq!(
+            floor(&ih),
+            None,
+            "no pool, no floor: the listener offers as before"
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        let first = register(ih, tx.clone());
+        note_floor(ih, 100);
+        assert_eq!(floor(&ih), Some(100));
+        note_floor(ih, 140);
+        assert_eq!(floor(&ih), Some(140), "the newest floor wins");
+        let second = register(ih, tx);
+        drop(first);
+        assert_eq!(
+            floor(&ih),
+            Some(140),
+            "kept while another pool follows the infohash"
+        );
+        drop(second);
+        assert_eq!(
+            floor(&ih),
+            None,
+            "a stale floor must not outlive the last pool"
+        );
+        assert_eq!(floor(&[0x53u8; 20]), None);
+    }
 }

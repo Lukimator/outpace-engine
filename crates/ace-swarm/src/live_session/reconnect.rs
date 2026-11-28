@@ -5,6 +5,8 @@ use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
 const MAX_CANDIDATES: usize = 1024;
+/// First wait before redialling a peer whose window was behind our cursor.
+const STALE_WINDOW_RETRY: Duration = Duration::from_secs(30);
 // A stream normally has one source. Bound priority announcements so bad sources cannot
 // place an arbitrarily long run of timeouts in front of healthy PEX/discovery peers.
 const MAX_SOURCES: usize = 8;
@@ -194,6 +196,17 @@ impl SessionCandidates {
         }
     }
 
+    /// The peer answered, but its live window ends before the piece we need. That is not a
+    /// network failure that clears in seconds: a peer behind the live edge stays behind. Seen
+    /// 28-11-2026: the pool redialled the same peer, about 500 pieces behind, every 1-8 s for
+    /// minutes. Back off 30 s, then 60 s, then 120 s.
+    pub(super) fn stale_window(&mut self, addr: SocketAddrV4, now: Instant) {
+        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            c.failures = c.failures.saturating_add(1);
+            c.retry_at = now + STALE_WINDOW_RETRY * (1u32 << c.failures.saturating_sub(1).min(2));
+        }
+    }
+
     pub(super) fn productive(&mut self, addr: SocketAddrV4) {
         // Real contiguous output ends nonproductive exploration. Restore source priority
         // for the next outage without resetting any other peer's failure/cooldown history.
@@ -258,6 +271,25 @@ impl SessionCandidates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_window_backs_off_far_longer_than_a_failure() {
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 7), 8621);
+        let mut c = SessionCandidates::default();
+        c.learn(addr, CandidateKind::Pex);
+        let now = Instant::now();
+        let waits: Vec<u64> = (0..4)
+            .map(|_| {
+                c.stale_window(addr, now);
+                c.failure_snapshot(addr)
+                    .unwrap()
+                    .1
+                    .duration_since(now)
+                    .as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [30, 60, 120, 120]);
+    }
     use std::net::Ipv4Addr;
 
     fn addr(port: u16) -> SocketAddrV4 {

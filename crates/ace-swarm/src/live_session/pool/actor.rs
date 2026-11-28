@@ -482,7 +482,7 @@ impl PoolActor<'_> {
                 self.continuity.reasm.next_needed()
             );
             self.candidates.explored(upstream.addr);
-            self.candidates.failed(upstream.addr, Instant::now());
+            self.candidates.stale_window(upstream.addr, Instant::now());
             let now = Instant::now();
             let output_remaining = match self.continuity.output_budget(now) {
                 OutputBudget::Remaining(remaining) => Some(remaining),
