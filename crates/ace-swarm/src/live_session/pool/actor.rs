@@ -9,6 +9,17 @@ mod publication;
 mod reciprocal;
 use publication::PublicationOperation;
 
+/// Announce every newly completed piece to the upstreams as an Acestream id=4 live HAVE
+/// (`OUTPACE_POOL_HAVE=1`; off by default). Only the separate seeder did this, so a peer we
+/// download from saw our window frozen at connect time and never requested anything from
+/// us: 0 kB/s up and no peer served, while the official engine uploads on the very sockets
+/// it downloads from. Measured 27/28-11-2026: with it, Outpace uploads like the official
+/// engine (270-670 kB/s) and keeps more peers in a mid-size swarm.
+fn pool_have_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OUTPACE_POOL_HAVE").is_ok_and(|v| v == "1"))
+}
+
 type OutputReservation = std::pin::Pin<
     Box<
         dyn std::future::Future<
@@ -977,6 +988,19 @@ impl PoolActor<'_> {
                             .publication
                             .entry(piece)
                             .or_insert(PublicationStatus::Needed);
+                        if crate::inbound_upstream::enabled() {
+                            crate::inbound_upstream::note_floor(
+                                self.info.infohash,
+                                self.continuity.min_resumable_max(),
+                            );
+                        }
+                        if pool_have_enabled() {
+                            // Never abort a peer for a full queue: a HAVE is advisory.
+                            let have = ace_wire::live_codec::live_have(piece as u32);
+                            for peer in self.peers.values() {
+                                let _ = peer.commands.try_send(PeerCommand::Send(have.clone()));
+                            }
+                        }
                     }
                 }
             }

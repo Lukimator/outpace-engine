@@ -183,6 +183,8 @@ async fn open_resource_inner(
                     deadline: Some(deadline),
                     pool: options.pool.clone(),
                     policy,
+                    user_agent: None,
+                    accept_redirect: false,
                     #[cfg(test)]
                     tls_root: None,
                 },

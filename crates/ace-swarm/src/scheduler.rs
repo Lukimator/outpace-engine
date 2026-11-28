@@ -36,12 +36,29 @@ impl PeerView {
 pub struct Scheduler {
     max_in_flight: usize,
     requested: BTreeSet<u64>,
-    /// Pieces completed while output was withheld (startup corroboration, #521). The
+    /// Pieces completed ahead of the cursor (including startup corroboration, #521). The
     /// reassembler owns them at or beyond `next_needed` until output drains past them,
     /// and they must not be requested again meanwhile. Bounded by the
     /// reassembly window; pruned with `requested`. A sorted `Vec` rather than a set: it
     /// is usually empty or tiny and keeps its capacity, so steady state never allocates.
     completed: Vec<u64>,
+    /// Fork (casa): pieces from the cursor that are also requested from a second peer.
+    hedge: u64,
+}
+
+/// Fork (casa): `OUTPACE_HEDGE_PIECES` (default 0 = upstream behaviour). The official engine
+/// downloads ~1.8x the bitrate and keeps 7-14 peers delivering at once (measured 22-11-2026);
+/// asking a second peer for the pieces next to the playback cursor means one slow peer no
+/// longer freezes the output, and the reserve peers stay warm instead of idling.
+fn hedge_pieces() -> u64 {
+    static HEDGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HEDGE.get_or_init(|| {
+        std::env::var("OUTPACE_HEDGE_PIECES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+            .min(64)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,10 +156,15 @@ impl ActivePeers {
                 in_flight: peer.in_flight.len(),
             })
             .collect();
-        let assigned = match queue_slots {
-            Some(slots) => scheduler.assign_with_queue_slots(next_needed, head, &views, slots),
-            None => scheduler.assign(next_needed, head, &views),
-        };
+        // Fork (casa): a timed-out piece stays in its slow peer's in-flight set, so tell the
+        // scheduler who already holds each piece; the retry must go to someone else.
+        let mut holders: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for (&id, peer) in &self.peers {
+            for &piece in &peer.in_flight {
+                holders.entry(piece).or_default().insert(id);
+            }
+        }
+        let assigned = scheduler.assign_inner(next_needed, head, &views, queue_slots, &holders);
         let mut out = Vec::with_capacity(assigned.len());
         for (peer_id, piece) in assigned {
             if let Some(peer) = self.peers.get_mut(&peer_id) {
@@ -237,7 +259,14 @@ impl Scheduler {
             max_in_flight: max_in_flight.max(1),
             requested: BTreeSet::new(),
             completed: Vec::new(),
+            hedge: hedge_pieces(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_hedge(mut self, hedge: u64) -> Self {
+        self.hedge = hedge;
+        self
     }
 
     /// Decide requests to issue this tick. Considers pieces in `[next_needed, head]` (the
@@ -246,10 +275,11 @@ impl Scheduler {
     /// has spare in-flight capacity. Returns `(peer_id, piece)` pairs and records them as
     /// in-flight.
     pub fn assign(&mut self, next_needed: u64, head: u64, peers: &[PeerView]) -> Vec<(u64, u64)> {
-        self.assign_inner(next_needed, head, peers, None)
+        self.assign_inner(next_needed, head, peers, None, &BTreeMap::new())
     }
 
     /// Queue credits constrain admission; reserved pieces do not consume its bounded scan.
+    #[cfg(test)]
     pub(crate) fn assign_with_queue_slots(
         &mut self,
         next_needed: u64,
@@ -257,15 +287,24 @@ impl Scheduler {
         peers: &[PeerView],
         queue_slots: &BTreeMap<u64, usize>,
     ) -> Vec<(u64, u64)> {
-        self.assign_inner(next_needed, head, peers, Some(queue_slots))
+        self.assign_inner(
+            next_needed,
+            head,
+            peers,
+            Some(queue_slots),
+            &BTreeMap::new(),
+        )
     }
 
+    /// `holders`: peers that still have each piece in flight (a timed-out request keeps its
+    /// slot). A piece is never re-assigned to one of them.
     fn assign_inner(
         &mut self,
         next_needed: u64,
         head: u64,
         peers: &[PeerView],
         queue_slots: Option<&BTreeMap<u64, usize>>,
+        holders: &BTreeMap<u64, BTreeSet<u64>>,
     ) -> Vec<(u64, u64)> {
         // Drop bookkeeping for pieces we've moved past.
         self.requested.retain(|&p| p >= next_needed);
@@ -319,14 +358,29 @@ impl Scheduler {
                 // peers for later pieces. Differences beyond the ceiling cannot help this
                 // pass, so those (and exact) ties keep the last-view order.
                 let horizon = ceiling;
-                if let Some(slot) = cap
+                let held = holders.get(&piece);
+                let fresh = |p: &PeerView| !held.is_some_and(|h| h.contains(&p.id));
+                let mut chosen = cap
                     .iter_mut()
-                    .filter(|(p, c, slots)| *c > 0 && *slots > 0 && p.covers(piece))
-                    .max_by_key(|(p, c, _)| (*c, std::cmp::Reverse(p.max_piece.min(horizon))))
-                {
+                    .filter(|(p, c, slots)| *c > 0 && *slots > 0 && p.covers(piece) && fresh(p))
+                    .max_by_key(|(p, c, _)| (*c, std::cmp::Reverse(p.max_piece.min(horizon))));
+                // Fork (casa): the playback cursor blocks everything behind it. When its retry
+                // finds every other covering peer at the in-flight cap, exceed the cap by one
+                // rather than leave it with the peer that already stalled on it (seen 22-11-2026:
+                // 40 s re-requesting one piece while later pieces kept arriving).
+                if chosen.is_none() && piece == next_needed && held.is_some() {
+                    chosen = cap
+                        .iter_mut()
+                        // Without explicit queue credits `slots` mirrors the cap we are exceeding.
+                        .filter(|(p, _, slots)| {
+                            (queue_slots.is_none() || *slots > 0) && p.covers(piece) && fresh(p)
+                        })
+                        .max_by_key(|(p, c, _)| (*c, std::cmp::Reverse(p.max_piece.min(horizon))));
+                }
+                if let Some(slot) = chosen {
                     out.push((slot.0.id, piece));
-                    slot.1 -= 1;
-                    slot.2 -= 1;
+                    slot.1 = slot.1.saturating_sub(1);
+                    slot.2 = slot.2.saturating_sub(1);
                     self.requested.insert(piece);
                 }
             }
@@ -336,6 +390,41 @@ impl Scheduler {
             };
             piece = next;
         }
+        if self.hedge > 0 {
+            // Fork (casa): second copy of the pieces next to the cursor, only to a peer with
+            // spare capacity that does not already hold it. Never a third copy.
+            let mut now_held: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+            for &(id, p) in &out {
+                now_held.entry(p).or_default().insert(id);
+            }
+            let last = head.min(next_needed.saturating_add(self.hedge - 1));
+            let mut piece = next_needed;
+            while piece <= last {
+                if self.requested.contains(&piece) {
+                    let mut who = holders.get(&piece).cloned().unwrap_or_default();
+                    if let Some(h) = now_held.get(&piece) {
+                        who.extend(h);
+                    }
+                    if who.len() == 1 {
+                        if let Some(slot) = cap
+                            .iter_mut()
+                            .filter(|(p, c, slots)| {
+                                *c > 0 && *slots > 0 && p.covers(piece) && !who.contains(&p.id)
+                            })
+                            .max_by_key(|(_, c, _)| *c)
+                        {
+                            out.push((slot.0.id, piece));
+                            slot.1 = slot.1.saturating_sub(1);
+                            slot.2 = slot.2.saturating_sub(1);
+                        }
+                    }
+                }
+                let Some(next) = piece.checked_add(1) else {
+                    break;
+                };
+                piece = next;
+            }
+        }
         out
     }
 
@@ -344,9 +433,10 @@ impl Scheduler {
         self.requested.remove(&piece);
     }
 
-    /// A request completed while output is withheld (the startup decision, #521): the
-    /// cursor cannot pass this piece yet, so remember it rather than re-request it on
-    /// every turn. Ordinary completions keep the cheaper `on_complete`.
+    /// A request completed but the cursor cannot pass this piece yet (an earlier piece is
+    /// missing, or the startup decision withholds output, #521): remember it rather than
+    /// re-request it on every turn. A piece that drains at once keeps the cheaper
+    /// `on_complete`.
     pub fn on_complete_withheld(&mut self, piece: u64) {
         self.requested.remove(&piece);
         if let Err(at) = self.completed.binary_search(&piece) {
@@ -499,6 +589,104 @@ mod tests {
     }
 
     #[test]
+    fn retry_never_goes_back_to_the_peer_holding_the_piece() {
+        // Peer 1 stalled on piece 5 and has the most spare capacity; the retry goes to 2.
+        let mut s = Scheduler::new(4);
+        let holders = BTreeMap::from([(5, BTreeSet::from([1]))]);
+        let got = s.assign_inner(
+            5,
+            5,
+            &[peer(1, 0, 9, true, 1), peer(2, 0, 9, true, 3)],
+            None,
+            &holders,
+        );
+        assert_eq!(got, vec![(2, 5)]);
+    }
+
+    #[test]
+    fn stalled_cursor_may_exceed_the_cap_of_another_peer() {
+        // Peer 2 is full with later pieces; the cursor piece still leaves peer 1.
+        let mut s = Scheduler::new(2);
+        let holders = BTreeMap::from([(5, BTreeSet::from([1]))]);
+        let got = s.assign_inner(
+            5,
+            5,
+            &[peer(1, 0, 9, true, 1), peer(2, 0, 9, true, 2)],
+            None,
+            &holders,
+        );
+        assert_eq!(got, vec![(2, 5)]);
+        // A piece behind the cursor does not get the exception.
+        let mut s = Scheduler::new(2);
+        let holders = BTreeMap::from([(6, BTreeSet::from([1]))]);
+        let got = s.assign_inner(
+            5,
+            6,
+            &[peer(1, 0, 9, true, 2), peer(2, 0, 9, true, 2)],
+            None,
+            &holders,
+        );
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn hedge_asks_a_second_peer_for_the_pieces_next_to_the_cursor() {
+        let mut s = Scheduler::new(4).with_hedge(2);
+        let got = s.assign_inner(
+            5,
+            9,
+            &[peer(1, 0, 9, true, 0), peer(2, 0, 9, true, 0)],
+            None,
+            &BTreeMap::new(),
+        );
+        // Normal pass spreads 5..=9; then 5 and 6 get a copy on the other peer.
+        let mut copies: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for (id, p) in &got {
+            copies.entry(*p).or_default().insert(*id);
+        }
+        assert_eq!(copies[&5].len(), 2);
+        assert_eq!(copies[&6].len(), 2);
+        assert_eq!(copies[&7].len(), 1);
+        assert_eq!(got.len(), 7);
+    }
+
+    #[test]
+    fn hedge_never_makes_a_third_copy_nor_exceeds_the_cap() {
+        // Piece 5 already on peers 1 and 2: no copy for 3.
+        let mut s = Scheduler::new(2).with_hedge(1);
+        s.requested.insert(5);
+        let holders = BTreeMap::from([(5, BTreeSet::from([1, 2]))]);
+        let got = s.assign_inner(
+            5,
+            5,
+            &[
+                peer(1, 0, 9, true, 1),
+                peer(2, 0, 9, true, 1),
+                peer(3, 0, 9, true, 0),
+            ],
+            None,
+            &holders,
+        );
+        assert!(got.is_empty());
+        // Piece 5 on peer 1 only, but peer 2 is full: no copy.
+        let mut s = Scheduler::new(2).with_hedge(1);
+        s.requested.insert(5);
+        let holders = BTreeMap::from([(5, BTreeSet::from([1]))]);
+        let got = s.assign_inner(
+            5,
+            5,
+            &[peer(1, 0, 9, true, 1), peer(2, 0, 9, true, 2)],
+            None,
+            &holders,
+        );
+        assert!(got.is_empty());
+        // Hedge off (default): unchanged behaviour.
+        let mut s = Scheduler::new(4).with_hedge(0);
+        let got = s.assign(5, 9, &[peer(1, 0, 9, true, 0), peer(2, 0, 9, true, 0)]);
+        assert_eq!(got.len(), 5);
+    }
+
+    #[test]
     fn assigns_up_to_in_flight_cap_for_one_peer() {
         let mut s = Scheduler::new(3);
         let got = s.assign(0, 100, &[peer(1, 0, 100, true, 0)]);
@@ -602,6 +790,27 @@ mod tests {
         s.on_complete_withheld(2);
         s.clear_in_flight();
         assert_eq!(s.assign(2, 10, &peers), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn a_piece_completed_ahead_of_a_stuck_cursor_is_not_requested_again() {
+        let mut s = Scheduler::new(4);
+        assert_eq!(
+            s.assign(0, 3, &[peer(1, 0, 9, true, 0)]),
+            vec![(1, 0), (1, 1), (1, 2), (1, 3)]
+        );
+        // 1..=3 land, 0 is still missing: the cursor stays at 0.
+        for p in 1..=3 {
+            s.on_complete_withheld(p);
+        }
+        s.on_drop(0); // 0 timed out and is re-queued
+        assert_eq!(s.assign(0, 3, &[peer(1, 0, 9, true, 0)]), vec![(1, 0)]);
+        // A rejected piece is fetched again.
+        s.on_drop(2);
+        assert_eq!(s.assign(0, 3, &[peer(1, 0, 9, true, 1)]), vec![(1, 2)]);
+        // Once the cursor passes them the bookkeeping is pruned.
+        s.assign(4, 3, &[peer(1, 0, 9, true, 0)]);
+        assert!(s.completed.is_empty());
     }
 
     #[test]

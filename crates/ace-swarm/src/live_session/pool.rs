@@ -26,6 +26,7 @@ fn receive_pool_refill(
         PoolRefill::Learned(upstream) | PoolRefill::ReservedDiscovered(upstream) => {
             learned_pending.remove(&upstream.addr).then_some(upstream)
         }
+        PoolRefill::Inbound(upstream) => Some(upstream),
     }
 }
 
@@ -318,6 +319,8 @@ pub(super) async fn follow_peer_pool_with_discovery(
     // gossip can be connected and fed into the same pool-add path (keeps `refill_rx` open
     // even after the background refill task finishes).
     let pex_tx = refill_tx.clone();
+    let _inbound_adopter = (crate::inbound_upstream::enabled() && !seed.peer_policy.is_private())
+        .then(|| pool_support::spawn_inbound_adopter(info.infohash, refill_tx.clone()));
     let learned_connects: tokio::task::JoinSet<(SocketAddrV4, Option<PeerConnectFailure>, bool)> =
         tokio::task::JoinSet::new();
     let learned_pending = HashSet::new();

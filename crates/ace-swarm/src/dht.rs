@@ -920,6 +920,11 @@ async fn dht_walk_owned(
         metrics.recovery_peers,
         metrics.frontier_exhausted,
     );
+    crate::startup_trace::record_dht_walk(
+        infohash,
+        metrics.peers_discovered,
+        metrics.nodes_queried,
+    );
     metrics
 }
 

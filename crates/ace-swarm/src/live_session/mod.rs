@@ -695,6 +695,8 @@ pub(super) struct TransportRecovery {
 pub(super) enum PoolRefill {
     ReservedDiscovered(ConnectedUpstream),
     Learned(ConnectedUpstream),
+    /// A peer that dialled us (see `crate::inbound_upstream`); it holds no pending reservation.
+    Inbound(ConnectedUpstream),
 }
 
 type CandidateConnectCompletion = (SocketAddrV4, Option<PeerConnectFailure>, bool);

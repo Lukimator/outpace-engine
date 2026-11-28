@@ -353,6 +353,8 @@ pub fn router_with_services(
             )
             .route("/ace/stat/{id}/{token}", get(ace_stat))
             .route("/ace/cmd/{id}/{token}", get(ace_command))
+            .route("/ace/hlsts/{token}", get(ace_hls_as_ts))
+            .route("/ace/hlsts/{token}/ctl", get(ace_hls_as_ts_ctl))
             .route("/server/api", get(server_api))
             .route("/webui/api/service", get(server_api));
     }

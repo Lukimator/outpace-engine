@@ -93,6 +93,8 @@ struct HlsState {
     filter_sdt: bool,
     /// The source reached EOF: the retained segments are final and the playlist is closed.
     ended: bool,
+    /// The session's "media reached viewers" flag; set when the first segment completes.
+    delivered: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 struct HlsSegment {
@@ -149,6 +151,7 @@ impl HlsPackager {
                 independent_start: false,
                 filter_sdt,
                 ended: false,
+                delivered: None,
             }),
             ready: tokio::sync::Notify::new(),
             max_segment_bytes,
@@ -164,6 +167,7 @@ impl HlsPackager {
         let media = Self::new(config, session.metadata().title.clone());
         {
             let mut st = media.state.lock().unwrap();
+            st.delivered = Some(session.media_delivered_flag());
             st.strict = strict;
             st.generation_opening = strict;
             if strict {
@@ -851,6 +855,9 @@ impl HlsPackager {
             duration,
             discontinuity,
         });
+        if let Some(delivered) = &st.delivered {
+            delivered.store(true, std::sync::atomic::Ordering::Release);
+        }
         st.generation_segments = st.generation_segments.saturating_add(1);
         let count = if st.strict || st.source_generation {
             st.generation_segments

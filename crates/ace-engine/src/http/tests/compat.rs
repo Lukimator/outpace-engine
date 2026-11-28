@@ -1136,8 +1136,9 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
     let _session = st.manager.get_or_start("fix", "stats").await.unwrap();
     let token = st.ace_sessions.mint("stats".into(), "stats".into());
     let Json(json) = ace_stat(State(st.clone()), Path(("stats".into(), token))).await;
-    assert_eq!(json["response"]["speed_down"], 1.5);
-    assert_eq!(json["response"]["speed_up"], 0.5);
+    // 1536 B/s and 512 B/s, rounded to whole kB/s as the official engine reports them.
+    assert_eq!(json["response"]["speed_down"], 2);
+    assert_eq!(json["response"]["speed_up"], 1);
     let pos = &json["response"]["livepos"];
     assert_eq!(pos["pos"], 5);
     assert_eq!(pos["last"], 9);

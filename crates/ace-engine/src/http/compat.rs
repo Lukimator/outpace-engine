@@ -28,6 +28,30 @@ pub(super) async fn ace_getstream(
         }
     };
     if let Some(origin) = &selection.hls_origin {
+        if crate::hls_ts::enabled() {
+            // An Ace client asked for MPEG-TS, as the official engine serves these.
+            crate::alog!("[ace-compat] HLS origin served as MPEG-TS");
+            if mode == AceGetstreamMode::Direct {
+                return hls_ts_body(origin.manifest_url.clone());
+            }
+            let token = crate::hls_ts::register(&origin.manifest_url);
+            let base = request_base(&headers);
+            return Json(json!({
+                "response": {
+                    "infohash": selection.public_id,
+                    "playback_url": format!("{base}/ace/hlsts/{token}"),
+                    "stat_url": format!("{base}/ace/hlsts/{token}/ctl"),
+                    "command_url": format!("{base}/ace/hlsts/{token}/ctl"),
+                    "playback_session_id": token,
+                    "client_session_id": -1,
+                    "is_live": 1,
+                    "is_encrypted": 0,
+                    "metadata": stream_metadata_json(&origin.metadata)
+                },
+                "error": null
+            }))
+            .into_response();
+        }
         return origin_hls_response(
             &s,
             &headers,
@@ -601,10 +625,19 @@ pub(super) async fn ace_stat(
         return Json(json!({ "response": null, "error": "invalid or expired playback session" }));
     };
     let public_id = ace_public_id(&id);
+    // Phase + startup trace ride along on the classic stat so a client that only speaks the
+    // AceStream API (a proxy, a panel) can show WHY a start is slow, from the first instant.
+    let startup = super::streams::startup_trace_json(&session_key);
     let Some(session) = s.manager.get(&network, &session_key).await else {
+        let phase = s
+            .manager
+            .start_status(&network, &session_key)
+            .map(|attempt| attempt.phase().as_str());
         return Json(json!({
             "response": {
                 "status": "idle",
+                "phase": phase,
+                "startup": startup,
                 "speed_down": 0, "speed_up": 0, "livepos": null,
                 "peers": 0,
                 "downloaded": 0,
@@ -621,12 +654,16 @@ pub(super) async fn ace_stat(
     };
 
     let stats = session.stats().await;
+    let (phase, _) = super::streams::session_phase(&session, &stats);
     let timeshift = timeshift_status(&s, &id, &token).await;
     Json(json!({
         "response": {
             "status": "dl",
-            "speed_down": stats.download_rate as f64 / 1024.0,
-            "speed_up": stats.upload_rate as f64 / 1024.0,
+            "phase": phase.as_str(),
+            "startup": startup,
+            // Whole kB/s, like the official engine: clients print the number as is.
+            "speed_down": (stats.download_rate + 512) / 1024,
+            "speed_up": (stats.upload_rate + 512) / 1024,
             "livepos": live_position_json(stats.livepos.as_ref()),
             "peers": stats.peers,
             "downloaded": stats.downloaded,
@@ -963,6 +1000,27 @@ impl AceStreamSelection {
     }
 
     fn with_hls_origin(mut self, origin: HlsOrigin) -> Self {
+        // Without the query: it may carry a signature.
+        let shown = origin.manifest_url.split('?').next().unwrap_or_default();
+        // A loopback Ace engine is the broadcaster's own engine: play its swarm, as the
+        // official engine does (a 127.0.0.1 URL is useless to any player).
+        match loopback_ace_target(&origin.manifest_url) {
+            Some(LoopbackAce::Infohash(swarm)) => {
+                crate::alog!("[ace-compat] HLS origin {shown} is a loopback Ace engine; playing swarm {swarm}");
+                self.session_key = swarm.clone();
+                return self.with_resolved_stream(swarm, origin.metadata);
+            }
+            Some(LoopbackAce::ContentId(cid)) => {
+                crate::alog!("[ace-compat] HLS origin {shown} is a loopback Ace engine; playing content id {cid}");
+                self.public_id = cid.clone();
+                self.playback_id = format!("cid:{cid}");
+                self.session_key = format!("cid:{cid}");
+                self.content_id = Some(cid);
+                self.metadata = origin.metadata;
+                return self;
+            }
+            None => crate::alog!("[ace-compat] HLS origin {shown}"),
+        }
         self.metadata = origin.metadata.clone();
         self.hls_origin = Some(origin);
         self
@@ -974,6 +1032,11 @@ pub(super) async fn resolve_ace_selection(
     params: &HashMap<String, String>,
 ) -> Result<AceStreamSelection, String> {
     let mut selection = ace_selected_stream(params)?;
+    // Only a request that named a bare infohash gets the HLS-origin catalog check below; a
+    // content id resolved to its swarm here already went through the catalog once.
+    let asked_infohash = selection.content_id.is_none()
+        && selection.playback_id.len() == 40
+        && selection.playback_id.bytes().all(|b| b.is_ascii_hexdigit());
     if s.peer_policy.is_private()
         && crate::transport_url::decode_transport_url(&selection.playback_id).is_some()
     {
@@ -1053,6 +1116,28 @@ pub(super) async fn resolve_ace_selection(
             selection.metadata = info.metadata;
         }
     }
+    // `infohash=` may name a catalog entry whose descriptor is an HLS origin, not a swarm
+    // (seen 28-11-2026: the official engine plays it, the infohash path here answered 422
+    // «Catalog lookup failed: HlsOrigin»). Ask the catalog
+    // up front only for that case, and hand the origin over the same way content ids do.
+    if s.resolve_content_ids_in_getstream
+        && asked_infohash
+        && selection.hls_origin.is_none()
+        && !s.peer_policy.is_private()
+    {
+        if let Err(ace_swarm::resolve::ResolveError::HlsOrigin(origin)) =
+            ace_swarm::resolve::resolve_infohash_via_catalog(&selection.playback_id).await
+        {
+            // Seen live: the origin is `http://127.0.0.1:6878/ace/manifest.m3u8?infohash=<swarm>`,
+            // i.e. "the broadcaster's own local Ace engine". The official engine plays that swarm;
+            // a loopback URL is useless to any player, so do the same.
+            // The session must become the swarm too, or playback re-resolves the alias (422).
+            selection = selection.with_hls_origin(*origin);
+            if selection.hls_origin.is_some() {
+                return Ok(selection);
+            }
+        }
+    }
     // The provider may reject a selector synchronously. Cold Ace infohashes proceed to
     // asynchronous authenticated catalog resolution when the playback URL is opened.
     if let Some(network) = network.as_deref() {
@@ -1067,6 +1152,71 @@ pub(super) async fn resolve_ace_selection(
         }
     }
     Ok(selection)
+}
+
+fn hls_ts_body(manifest_url: String) -> Response {
+    let rx = crate::hls_ts::stream(manifest_url);
+    let body = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "video/mp2t"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response()
+}
+
+pub(super) async fn ace_hls_as_ts(Path(token): Path<String>) -> Response {
+    match crate::hls_ts::lookup(&token) {
+        Some(url) => hls_ts_body(url),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// stat/command for an HLS-as-TS lease: nothing to report or stop (the body ends with the client).
+pub(super) async fn ace_hls_as_ts_ctl(Path(token): Path<String>) -> Response {
+    if crate::hls_ts::lookup(&token).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({
+        "response": { "status": "dl", "peers": 0, "speed_down": 0, "speed_up": 0 },
+        "error": null
+    }))
+    .into_response()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoopbackAce {
+    Infohash(String),
+    ContentId(String),
+}
+
+/// What an HLS origin that is just a loopback Ace engine plays
+/// (`http://127.0.0.1:<port>/…?infohash=<40 hex>` or `?id=` / `?content_id=`; `localhost` too).
+fn loopback_ace_target(manifest_url: &str) -> Option<LoopbackAce> {
+    let rest = manifest_url.strip_prefix("http://")?;
+    let (authority, path_query) = rest.split_once('/')?;
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+    if !(host == "localhost" || host.starts_with("127.")) {
+        return None;
+    }
+    let (_, query) = path_query.split_once('?')?;
+    let hex40 = |v: &str| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit());
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        if !hex40(value) {
+            return None;
+        }
+        let value = value.to_ascii_lowercase();
+        match key {
+            "infohash" => Some(LoopbackAce::Infohash(value)),
+            "id" | "content_id" => Some(LoopbackAce::ContentId(value)),
+            _ => None,
+        }
+    })
 }
 
 /// HLS descriptors refer to an existing origin. Do not mint swarm/control leases or relabel
@@ -1279,4 +1429,57 @@ pub(super) fn request_base(headers: &HeaderMap) -> String {
         .filter(|h| !h.is_empty())
         .unwrap_or("127.0.0.1:6878");
     format!("http://{host}")
+}
+
+#[cfg(test)]
+mod loopback_ace_target_tests {
+    use super::{loopback_ace_target, LoopbackAce};
+
+    const IH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn picks_the_swarm_of_a_loopback_ace_manifest() {
+        let url = format!("http://127.0.0.1:6878/ace/manifest.m3u8?infohash={IH}&hlc=1");
+        assert_eq!(
+            loopback_ace_target(&url),
+            Some(LoopbackAce::Infohash(IH.into()))
+        );
+        let url = format!("http://localhost:6878/ace/manifest.m3u8?hlc=1&infohash={IH}");
+        assert_eq!(
+            loopback_ace_target(&url),
+            Some(LoopbackAce::Infohash(IH.into()))
+        );
+    }
+
+    #[test]
+    fn picks_the_content_id_of_a_loopback_ace_manifest() {
+        let url = format!(
+            "http://127.0.0.1:6878/ace/manifest.m3u8?id={}",
+            IH.to_uppercase()
+        );
+        assert_eq!(
+            loopback_ace_target(&url),
+            Some(LoopbackAce::ContentId(IH.into()))
+        );
+    }
+
+    #[test]
+    fn leaves_real_origins_alone() {
+        assert_eq!(
+            loopback_ace_target(&format!("http://cdn.example.com/ace/x.m3u8?infohash={IH}")),
+            None
+        );
+        assert_eq!(
+            loopback_ace_target(&format!("https://127.0.0.1/ace/x.m3u8?infohash={IH}")),
+            None
+        );
+        assert_eq!(
+            loopback_ace_target("http://127.0.0.1:6878/ace/manifest.m3u8?infohash=abc"),
+            None
+        );
+        assert_eq!(
+            loopback_ace_target(&format!("http://127.0.0.1:6878/x.m3u8?token={IH}")),
+            None
+        );
+    }
 }

@@ -96,6 +96,17 @@ pub(super) async fn connect_upstream_with_policy(
         "[ace] upstream attempt: result={outcome} {}",
         timing.summary()
     );
+    crate::startup_trace::record_connect(
+        &infohash,
+        match &result {
+            Ok(_) => crate::startup_trace::ConnectOutcome::Connected,
+            Err(PeerConnectStage::PolicyDenied) => crate::startup_trace::ConnectOutcome::Denied,
+            Err(PeerConnectStage::Tcp) => crate::startup_trace::ConnectOutcome::Tcp,
+            Err(PeerConnectStage::Handshake) => crate::startup_trace::ConnectOutcome::Handshake,
+            Err(PeerConnectStage::Window) => crate::startup_trace::ConnectOutcome::Window,
+            Err(PeerConnectStage::TotalTimeout) => crate::startup_trace::ConnectOutcome::Timeout,
+        },
+    );
     match result {
         Ok(upstream) => PeerConnectAttempt::Connected(upstream, timing),
         Err(stage) => PeerConnectAttempt::Failed(PeerConnectFailure {
@@ -316,6 +327,7 @@ pub(super) async fn connect_pool_with_cancel(
     }
     if stats.has_observations() {
         crate::alog!("[ace] no usable upstreams: {}", stats.summary());
+        crate::startup_trace::record_no_usable_upstream(&infohash);
     }
     Vec::new()
 }

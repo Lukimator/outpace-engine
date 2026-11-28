@@ -253,12 +253,16 @@ struct GatedProvider {
     peers: Arc<AtomicU32>,
     /// When set, the open fails with `NoPeers` once released instead of opening a source.
     fail: std::sync::atomic::AtomicBool,
+    /// Bytes of `FIXTURE` the source publishes once released; a prefix shorter than the
+    /// first keyframe never gets past the per-client keyframe gate.
+    emit_len: usize,
 }
 
 struct GatedSource {
     emit: Arc<Notify>,
     peers: Arc<AtomicU32>,
     sent: bool,
+    emit_len: usize,
 }
 
 #[async_trait]
@@ -269,7 +273,7 @@ impl TsSource for GatedSource {
         }
         self.emit.notified().await;
         self.sent = true;
-        Some(Bytes::copy_from_slice(&FIXTURE[..188 * 4]))
+        Some(Bytes::copy_from_slice(&FIXTURE[..self.emit_len]))
     }
     fn stats(&self) -> SourceStats {
         PeerStats(self.peers.clone()).snapshot()
@@ -321,6 +325,7 @@ impl StreamProvider for GatedProvider {
             emit: self.emit.clone(),
             peers: self.peers.clone(),
             sent: false,
+            emit_len: self.emit_len,
         }))
     }
 }
@@ -345,6 +350,7 @@ async fn status_reports_each_phase_from_the_start_request_through_playing() {
         emit: Arc::new(Notify::new()),
         peers: Arc::new(AtomicU32::new(0)),
         fail: Default::default(),
+        emit_len: 188 * 4,
     });
     let state = app_state(provider.clone());
     let app = router(state.clone());
@@ -376,6 +382,14 @@ async fn status_reports_each_phase_from_the_start_request_through_playing() {
     assert_eq!(phase(&app).await, (StatusCode::OK, json!("buffering")));
 
     provider.emit.notify_one();
+    // Playing means media reached a viewer, so the client has to actually read it.
+    let mut body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(5), futures::StreamExt::next(&mut body))
+        .await
+        .expect("media released")
+        .expect("body open")
+        .expect("body chunk");
+    assert_eq!(first[0], 0x47);
     tokio::time::timeout(Duration::from_secs(5), async {
         while phase(&app).await.1 != json!("playing") {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -386,7 +400,51 @@ async fn status_reports_each_phase_from_the_start_request_through_playing() {
     let body = json_body(get(&app, "/streams/gate/chan/status").await).await;
     assert!(body["error"].is_null(), "{body}");
     assert_eq!(body["peers"], 1);
-    drop(response);
+    drop(body);
+    state.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn output_held_by_the_keyframe_gate_is_not_playing() {
+    // A frozen source publishes the stale tail of its window: chunks leave the session but
+    // carry no access point, so the viewer receives nothing. That is not "playing".
+    let provider = Arc::new(GatedProvider {
+        entered: Notify::new(),
+        resolve: Notify::new(),
+        resolved: Notify::new(),
+        open: Notify::new(),
+        emit: Arc::new(Notify::new()),
+        peers: Arc::new(AtomicU32::new(1)),
+        fail: Default::default(),
+        emit_len: 188 * 2,
+    });
+    let state = app_state(provider.clone());
+    let app = router(state.clone());
+    let request = tokio::spawn({
+        let app = app.clone();
+        async move { get(&app, "/streams/gate/chan.ts").await }
+    });
+    provider.entered.notified().await;
+    provider.resolve.notify_one();
+    provider.resolved.notified().await;
+    provider.open.notify_one();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    provider.emit.notify_one();
+    let mut body = response.into_body().into_data_stream();
+    let read = tokio::time::timeout(
+        Duration::from_millis(300),
+        futures::StreamExt::next(&mut body),
+    )
+    .await;
+    assert!(
+        read.is_err(),
+        "the gate must hold a prefix without a keyframe"
+    );
+    let session = state.manager.get("gate", "chan").await.expect("session");
+    assert!(session.output_started(), "the chunk did leave the session");
+    assert_eq!(phase(&app).await, (StatusCode::OK, json!("buffering")));
+    drop(body);
     state.manager.shutdown().await;
 }
 
@@ -400,6 +458,7 @@ async fn cancelled_start_leaves_no_status_record() {
         emit: Arc::new(Notify::new()),
         peers: Arc::new(AtomicU32::new(0)),
         fail: Default::default(),
+        emit_len: 188 * 4,
     });
     let state = app_state(provider.clone());
     let app = router(state.clone());
@@ -438,6 +497,7 @@ async fn a_provider_error_after_stop_leaves_no_status_record() {
             emit: Arc::new(Notify::new()),
             peers: Arc::new(AtomicU32::new(0)),
             fail: true.into(),
+            emit_len: 188 * 4,
         });
         let state = app_state(provider.clone());
         let app = router(state.clone());

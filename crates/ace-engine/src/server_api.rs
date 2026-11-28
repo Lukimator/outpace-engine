@@ -166,7 +166,14 @@ fn version_code(version: &str) -> u64 {
 /// `get_status` result: engine liveness plus how many sessions are currently active.
 pub fn status_result(active_sessions: usize) -> Value {
     let status = if active_sessions > 0 { "dl" } else { "idle" };
-    json!({ "status": status, "active_sessions": active_sessions })
+    // `playlist_loaded` + `version` are what clients of the official engine poll to decide the
+    // engine is ready; without them a drop-in proxy reports this engine as still starting.
+    json!({
+        "status": status,
+        "active_sessions": active_sessions,
+        "playlist_loaded": true,
+        "version": { "version": env!("CARGO_PKG_VERSION") },
+    })
 }
 
 /// `get_network_connection_status` result: whether the daemon has usable networks registered.

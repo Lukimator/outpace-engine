@@ -67,6 +67,10 @@ pub struct PeerSession<S> {
     /// Ceiling applied to each individual I/O await (handshake, send, read).
     timeout: Duration,
     protocol: HandshakeProtocol,
+    /// Official inbound peers may send their 20-byte peer id well after
+    /// `INBOUND_PEER_ID_GRACE` (one WAN RTT later). Until the first frame is decoded, a
+    /// leading `R30------` blob must be skipped, not parsed as a length prefix.
+    pending_inbound_peer_id: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
@@ -78,10 +82,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
             receive_peak_capacity: 32 * 1024,
             timeout: DEFAULT_PEER_TIMEOUT,
             protocol: HandshakeProtocol::default(),
+            pending_inbound_peer_id: false,
         }
     }
 
     /// Override the per-operation I/O timeout.
+    /// The underlying transport, e.g. to read a TCP peer address.
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -223,6 +233,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
         if !peer_id_seen {
             if let Some(peer_id) = self.read_optional_deferred_peer_id().await? {
                 peer.peer_id = peer_id;
+            } else {
+                self.pending_inbound_peer_id = true;
             }
         }
         Ok(peer)
@@ -381,6 +393,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
         Ok(blob)
     }
 
+    /// Buffer frames until the peer's BEP-10 extended handshake is available and return its
+    /// payload without consuming anything: a later `read_message` still yields every frame.
+    /// `None` when `max_frames` other frames come first.
+    pub async fn peek_extended_handshake(&mut self, max_frames: usize) -> Result<Option<Vec<u8>>> {
+        loop {
+            let mut off = 0;
+            let mut decodable = true;
+            if self.pending_inbound_peer_id && !self.buf.is_empty() {
+                let probe = &self.buf[..self.buf.len().min(20)];
+                if looks_like_acestream_peer_id_prefix(probe) {
+                    if self.buf.len() < 20 {
+                        decodable = false;
+                    } else {
+                        off = 20;
+                    }
+                }
+            }
+            if decodable {
+                let mut frames = 0;
+                while let Some((msg, used)) = PeerMessage::decode(&self.buf[off..])? {
+                    if let PeerMessage::Extended { ext_id: 0, payload } = msg {
+                        return Ok(Some(payload));
+                    }
+                    off += used;
+                    frames += 1;
+                    if frames >= max_frames {
+                        return Ok(None);
+                    }
+                }
+            }
+            if self.buf.capacity() - self.buf.len() < 16 * 1024 {
+                self.buf.reserve(16 * 1024);
+            }
+            let mut writable = (&mut self.buf).limit(16 * 1024);
+            let n = with_timeout(self.timeout, self.stream.read_buf(&mut writable)).await??;
+            if n == 0 {
+                return Err(PeerError::Closed);
+            }
+        }
+    }
+
     /// Read exactly one peer message, buffering until a full frame is available.
     pub async fn read_message(&mut self) -> Result<PeerMessage> {
         loop {
@@ -388,9 +441,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
             {
                 self.receive_peak_capacity = self.receive_peak_capacity.max(self.buf.capacity());
             }
-            if let Some((msg, consumed)) = PeerMessage::decode(&self.buf)? {
-                self.buf.advance(consumed);
-                return Ok(msg);
+            let mut decodable = true;
+            if self.pending_inbound_peer_id && !self.buf.is_empty() {
+                let probe = &self.buf[..self.buf.len().min(20)];
+                if !looks_like_acestream_peer_id_prefix(probe) {
+                    self.pending_inbound_peer_id = false;
+                } else if self.buf.len() >= 20 {
+                    self.buf.advance(20);
+                    self.pending_inbound_peer_id = false;
+                    continue;
+                } else {
+                    decodable = false;
+                }
+            }
+            if decodable {
+                if let Some((msg, consumed)) = PeerMessage::decode(&self.buf)? {
+                    self.pending_inbound_peer_id = false;
+                    self.buf.advance(consumed);
+                    return Ok(msg);
+                }
             }
             // reserve() takes additional bytes beyond len, not a spare deficit.
             // Keep each poll bounded even if BytesMut has a larger allocation.
@@ -1409,6 +1478,68 @@ mod tests {
         let client_got = client_task.await.unwrap().unwrap();
         assert_eq!(client_got.infohash, ih);
         assert_eq!(client_got.peer_id, server_id);
+    }
+
+    #[tokio::test]
+    async fn peek_extended_handshake_leaves_every_frame_readable() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let ext = PeerMessage::Extended {
+            ext_id: 0,
+            payload: b"d2:mid9:max_piecei7eee".to_vec(),
+        };
+        let mut wire = b"R30------LATEPEERIDy".to_vec();
+        wire.extend(PeerMessage::Unchoke.encode());
+        wire.extend(ext.encode());
+        use tokio::io::AsyncWriteExt;
+        client.write_all(&wire).await.unwrap();
+
+        let mut session = PeerSession::new(server).with_timeout(Duration::from_millis(500));
+        session.pending_inbound_peer_id = true;
+        let PeerMessage::Extended { payload, .. } = &ext else {
+            unreachable!()
+        };
+        assert_eq!(
+            session.peek_extended_handshake(8).await.unwrap().as_ref(),
+            Some(payload)
+        );
+        assert_eq!(session.read_message().await.unwrap(), PeerMessage::Unchoke);
+        assert_eq!(session.read_message().await.unwrap(), ext);
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn read_message_skips_peer_id_arriving_after_grace() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let ih = [0x45u8; 20];
+        let client_id = *b"R30------LATEPEERIDy";
+        let server_id = *b"R30------SERVERPEERy";
+        let ext = PeerMessage::Extended {
+            ext_id: 0,
+            payload: b"d1:md11:ut_metadatai2eee".to_vec(),
+        };
+        let ext_wire = ext.encode();
+
+        let short = Handshake::new(ih, client_id).encode()[..46].to_vec();
+        let client_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            client.write_all(&short).await.unwrap();
+            let mut reply = [0u8; HANDSHAKE_LEN];
+            client.read_exact(&mut reply).await.unwrap();
+            // A WAN round trip: well past INBOUND_PEER_ID_GRACE.
+            tokio::time::sleep(INBOUND_PEER_ID_GRACE * 5).await;
+            client.write_all(&client_id).await.unwrap();
+            client.write_all(&ext_wire).await.unwrap();
+            client
+        });
+
+        let mut server_session = PeerSession::new(server).with_timeout(Duration::from_millis(500));
+        let got = server_session
+            .accept_handshake(server_id, |peer_ih| *peer_ih == ih)
+            .await
+            .unwrap();
+        assert_eq!(got.infohash, ih);
+        assert_eq!(server_session.read_message().await.unwrap(), ext);
+        drop(client_task.await.unwrap());
     }
 
     #[tokio::test]

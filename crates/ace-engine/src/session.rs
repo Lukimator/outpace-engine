@@ -26,6 +26,10 @@ pub struct StreamSession {
     support_pins: AtomicU64,
     /// Set once by the pump when the first media chunk leaves the session.
     output_started: Arc<AtomicBool>,
+    /// Set once a viewer-facing packager (TS keyframe gate or HLS segmenter) has released
+    /// media. A session can publish chunks that never get past the keyframe gate (a frozen
+    /// source's stale tail without an access point), so `output_started` alone over-reports.
+    media_delivered: Arc<AtomicBool>,
     stats: Arc<Mutex<SourceStats>>,
     live_stats: Option<StatsHandle>,
     metadata: StreamMetadata,
@@ -175,6 +179,7 @@ impl StreamSession {
             subscribers: Arc::new(AtomicU64::new(0)),
             support_pins: AtomicU64::new(0),
             output_started,
+            media_delivered: Arc::new(AtomicBool::new(false)),
             stats,
             live_stats,
             metadata,
@@ -233,6 +238,16 @@ impl StreamSession {
     /// True once the session has published its first media chunk.
     pub fn output_started(&self) -> bool {
         self.output_started.load(Ordering::Acquire)
+    }
+
+    /// True once media has actually left a keyframe gate or HLS segmenter for viewers.
+    pub fn media_delivered(&self) -> bool {
+        self.media_delivered.load(Ordering::Acquire)
+    }
+
+    /// Shared flag the viewer-facing packagers set when they first release media.
+    pub fn media_delivered_flag(&self) -> Arc<AtomicBool> {
+        self.media_delivered.clone()
     }
 
     pub fn subscriber_count(&self) -> u64 {

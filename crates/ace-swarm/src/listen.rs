@@ -817,7 +817,81 @@ async fn listener_shutdown(shutdown: &mut Option<tokio::sync::watch::Receiver<bo
     }
 }
 
-async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin>(
+/// Offer a TCP inbound connection to a live pool following `infohash` (see
+/// `crate::inbound_upstream`). Hands it back when nobody takes it, to be served as before.
+///
+/// Only a peer whose live window is past our newest piece can feed the pool; one at or behind
+/// us dialled in to download, so it keeps being served (the pool would drop it as stale).
+async fn adopt_inbound<S: AsyncRead + AsyncWrite + Unpin + 'static>(
+    mut session: PeerSession<S>,
+    infohash: &[u8; 20],
+    store: Option<&SharedStore>,
+) -> Option<PeerSession<S>> {
+    if !crate::inbound_upstream::enabled() || !crate::inbound_upstream::wants(infohash) {
+        return Some(session);
+    }
+    if (&session as &dyn std::any::Any)
+        .downcast_ref::<PeerSession<tokio::net::TcpStream>>()
+        .is_none()
+    {
+        return Some(session);
+    }
+    let peeked =
+        tokio::time::timeout(INBOUND_WINDOW_PEEK, session.peek_extended_handshake(32)).await;
+    let Ok(Ok(Some(payload))) = peeked else {
+        return Some(session);
+    };
+    let Some(theirs) = live_max_piece(&payload) else {
+        return Some(session);
+    };
+    let ours = match store {
+        Some(store) => store.lock().await.have_pieces().last().copied(),
+        None => None,
+    };
+    if ours.is_some_and(|ours| theirs + crate::inbound_upstream::adopt_lag_pieces() <= ours as i64)
+    {
+        return Some(session);
+    }
+    if crate::inbound_upstream::floor(infohash).is_some_and(|floor| theirs < floor) {
+        // The pool would drop it as stale and the connection would be lost: serve it instead.
+        return Some(session);
+    }
+    let mut slot = Some(session);
+    let Some(tcp) = (&mut slot as &mut dyn std::any::Any)
+        .downcast_mut::<Option<PeerSession<tokio::net::TcpStream>>>()
+    else {
+        return slot;
+    };
+    let session = tcp.take().expect("slot filled above");
+    let Ok(std::net::SocketAddr::V4(addr)) = session.get_ref().peer_addr() else {
+        *tcp = Some(session);
+        return slot;
+    };
+    match crate::inbound_upstream::offer(infohash, crate::inbound_upstream::Offer { session, addr })
+    {
+        Ok(()) => {
+            crate::alog!(
+                "[seed-listener] inbound {addr}: handed to live pool (max_piece={theirs}, pool floor={:?})",
+                crate::inbound_upstream::floor(infohash)
+            );
+            None
+        }
+        Err(back) => {
+            *tcp = Some(back.session);
+            slot
+        }
+    }
+}
+
+/// An inbound peer's extended handshake follows its basic handshake within a round trip.
+const INBOUND_WINDOW_PEEK: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn live_max_piece(payload: &[u8]) -> Option<i64> {
+    let hs = ace_wire::extended::ExtendedHandshake::parse(payload).ok()?;
+    hs.raw.get(b"mi")?.get(b"max_piece")?.as_int()
+}
+
+async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin + 'static>(
     stream: S,
     registry: SeedRegistry,
     our_peer_id: [u8; 20],
@@ -828,13 +902,18 @@ async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> ace_peer::Result<()> {
     let mut session = PeerSession::new(stream);
     let mut admitted = None;
-    session
+    let handshake = session
         .accept_handshake(our_peer_id, |key| {
             admitted = registry.admit_inbound(key, admission);
             admitted.is_some()
         })
         .await?;
     let snapshot = admitted.ok_or(ace_peer::PeerError::InfohashMismatch)?;
+    let Some(mut session) =
+        adopt_inbound(session, &handshake.infohash, snapshot.store.as_ref()).await
+    else {
+        return Ok(());
+    };
     let result = SeederSession::serve(
         &mut session,
         snapshot.store.clone(),

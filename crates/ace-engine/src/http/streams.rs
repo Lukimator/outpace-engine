@@ -117,6 +117,7 @@ pub(super) async fn stream_status(
                 "uploaded": stats.uploaded,
                 "peers_served": stats.peers_served,
                 "metadata": stream_metadata_json(session.metadata()),
+                "startup": startup_trace_json(&id),
             }))
             .into_response()
         }
@@ -129,6 +130,7 @@ pub(super) async fn stream_status(
                 "clients": 0,
                 "peers": 0,
                 "network_path": ace_swarm::proxy::path(),
+                "startup": startup_trace_json(&id),
             }))
             .into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
@@ -136,14 +138,21 @@ pub(super) async fn stream_status(
     }
 }
 
+/// Discovery and connect counters of the latest start, or `null` before resolution.
+pub(super) fn startup_trace_json(id: &str) -> serde_json::Value {
+    ace_swarm::startup_trace::snapshot(id)
+        .map(|trace| trace.to_json())
+        .unwrap_or(serde_json::Value::Null)
+}
+
 /// Start phase of a running session: `playing` once media has left the session, `failed` when
 /// audio normalization failed before any output, `buffering` while connected peers have not
 /// produced output yet, `connecting` before any peer connects.
-fn session_phase(
+pub(super) fn session_phase(
     session: &StreamSession,
     stats: &crate::provider::SourceStats,
 ) -> (StartPhase, Option<StartError>) {
-    if session.output_started() {
+    if session.output_started() && session.media_delivered() {
         return (StartPhase::Playing, None);
     }
     if let Some(state) = session.playback_state() {
@@ -435,9 +444,10 @@ pub(super) async fn stream_session_response(
         gate.enable_mpeg2();
         gate.preserve_transport_identity();
     }
+    let delivered = session.media_delivered_flag();
     let stream = futures::stream::unfold(
-        (sub, gate, state, false),
-        |(mut sub, mut gate, mut state, ended)| async move {
+        (sub, gate, state, false, delivered),
+        |(mut sub, mut gate, mut state, ended, delivered)| async move {
             if ended {
                 return None;
             }
@@ -450,14 +460,15 @@ pub(super) async fn stream_session_response(
                         if out.is_empty() {
                             continue;
                         }
-                        return Some((Ok(Bytes::from(out)), (sub, gate, state, false)));
+                        delivered.store(true, std::sync::atomic::Ordering::Release);
+                        return Some((Ok(Bytes::from(out)), (sub, gate, state, false, delivered)));
                     }
                     Ok(Some(StreamEvent::Discontinuity)) => reset_stream_keyframe_gate(&mut gate),
                     Ok(None) => return None,
                     Err(reason) => {
                         return Some((
                             Err(normalization_body_error(reason)),
-                            (sub, gate, state, true),
+                            (sub, gate, state, true, delivered),
                         ))
                     }
                 }
@@ -491,9 +502,19 @@ pub(super) async fn ace_stream_session_response(
         gate.enable_mpeg2();
         gate.preserve_transport_identity();
     }
+    let delivered = session.media_delivered_flag();
     let stream = futures::stream::unfold(
-        (sub, gate, cancel, expires_at, direct_lease, state, false),
-        |(mut sub, mut gate, mut cancel, expires_at, direct_lease, mut state, ended)| async move {
+        (
+            sub,
+            gate,
+            cancel,
+            expires_at,
+            direct_lease,
+            state,
+            false,
+            delivered,
+        ),
+        |(mut sub, mut gate, mut cancel, expires_at, direct_lease, mut state, ended, delivered)| async move {
             if ended {
                 return None;
             }
@@ -505,11 +526,12 @@ pub(super) async fn ace_stream_session_response(
                         Ok(Some(StreamEvent::Data(chunk) | StreamEvent::NormalizedData { bytes: chunk, .. })) => {
                             let out = gate.push(&chunk);
                             if out.is_empty() { continue; }
-                            return Some((Ok(Bytes::from(out)),(sub,gate,cancel,expires_at,direct_lease,state,false)));
+                            delivered.store(true, std::sync::atomic::Ordering::Release);
+                            return Some((Ok(Bytes::from(out)),(sub,gate,cancel,expires_at,direct_lease,state,false,delivered)));
                         }
                         Ok(Some(StreamEvent::Discontinuity)) => reset_stream_keyframe_gate(&mut gate),
                         Ok(None) => return None,
-                        Err(reason) => return Some((Err(normalization_body_error(reason)),(sub,gate,cancel,expires_at,direct_lease,state,true))),
+                        Err(reason) => return Some((Err(normalization_body_error(reason)),(sub,gate,cancel,expires_at,direct_lease,state,true,delivered))),
                     }
                 }
             }

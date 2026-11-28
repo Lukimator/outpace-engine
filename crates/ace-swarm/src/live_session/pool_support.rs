@@ -682,6 +682,85 @@ impl BufferScan {
     }
 }
 
+/// An inbound peer sends its live window within a round trip of the handshake; one that has
+/// not arrived in this long is not coming.
+const INBOUND_WINDOW_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Keeps this pool registered for inbound offers; dropping it (pool end) deregisters and
+/// abandons any connection still being read.
+pub(super) struct InboundAdopter {
+    _registration: crate::inbound_upstream::Registration,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for InboundAdopter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Read each offered inbound connection's live window and feed it into the pool through the
+/// same refill path as learned peers, so admission, capacity and stale-window rules apply.
+pub(super) fn spawn_inbound_adopter(
+    infohash: [u8; 20],
+    refill: mpsc::Sender<PoolRefill>,
+) -> InboundAdopter {
+    let (tx, mut rx) = mpsc::channel::<crate::inbound_upstream::Offer>(2);
+    let registration = crate::inbound_upstream::register(infohash, tx);
+    let task = tokio::spawn(async move {
+        let mut reading = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                offer = rx.recv() => {
+                    let Some(crate::inbound_upstream::Offer { mut session, addr }) = offer else {
+                        break;
+                    };
+                    reading.spawn(async move {
+                        let window = tokio::time::timeout(
+                            INBOUND_WINDOW_TIMEOUT,
+                            read_peer_window(&mut session),
+                        )
+                        .await;
+                        match window {
+                            Ok(Some((window, yourip, unchoked))) => Some(ConnectedUpstream {
+                                session,
+                                addr,
+                                window,
+                                unchoked,
+                                yourip,
+                            }),
+                            Ok(None) => {
+                                crate::alog!("[ace] inbound {addr}: no live window; not adopted");
+                                None
+                            }
+                            Err(_) => {
+                                crate::alog!("[ace] inbound {addr}: window timeout; not adopted");
+                                None
+                            }
+                        }
+                    });
+                }
+                Some(done) = reading.join_next(), if !reading.is_empty() => {
+                    let Ok(Some(upstream)) = done else { continue };
+                    let (addr, w) = (upstream.addr, upstream.window);
+                    if refill.send(PoolRefill::Inbound(upstream)).await.is_err() {
+                        break;
+                    }
+                    crate::alog!(
+                        "[ace] inbound {addr}: offered to pool window min={} max={}",
+                        w.min_piece,
+                        w.max_piece
+                    );
+                }
+            }
+        }
+    });
+    InboundAdopter {
+        _registration: registration,
+        task,
+    }
+}
+
 #[cfg(test)]
 mod bounded_stats_tests {
     use super::*;

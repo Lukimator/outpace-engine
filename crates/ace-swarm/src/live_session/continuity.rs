@@ -23,8 +23,42 @@ impl ResumeCursor {
             return true;
         }
         let head = i64::try_from(self.head).unwrap_or(i64::MAX);
+        // Fork (casa): a peer a few pieces short of the freshest one we have seen is normally just
+        // lagging in the swarm tree and will HAVE the piece seconds later. Rejecting it (and marking
+        // it failed) empties the pool on a live match — seen 21-11-2026, every upstream 2-8 pieces
+        // behind the head. OUTPACE_RESUME_LAG_PIECES keeps them; 0 restores upstream behaviour.
+        let lag = resume_lag_pieces();
+        let target = needed.min(head);
+        if lag > 0 && window.max_piece.saturating_add(lag) >= target {
+            return true;
+        }
         needed > head && window.max_piece >= head
     }
+
+    /// The lowest `max_piece` [`Self::window_can_resume`] accepts: a peer whose window ends
+    /// before it can only download from us, never feed this pool.
+    pub(super) fn min_resumable_max(&self) -> i64 {
+        let needed = i64::try_from(self.next_needed).unwrap_or(i64::MAX);
+        let head = i64::try_from(self.head).unwrap_or(i64::MAX);
+        let lag = resume_lag_pieces();
+        if lag > 0 {
+            needed.min(head).saturating_sub(lag)
+        } else if needed > head {
+            head
+        } else {
+            needed
+        }
+    }
+}
+
+fn resume_lag_pieces() -> i64 {
+    static LAG: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *LAG.get_or_init(|| {
+        std::env::var("OUTPACE_RESUME_LAG_PIECES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// First piece to request given a peer window and a configured prefetch depth.
@@ -238,6 +272,10 @@ impl Continuity {
         self.resume_cursor().window_can_resume(window)
     }
 
+    pub(super) fn min_resumable_max(&self) -> i64 {
+        self.resume_cursor().min_resumable_max()
+    }
+
     /// Rejected bytes cannot complete a request. Forget the partial chunk count and all
     /// outstanding copies, including requests assigned before a retransmission to another peer.
     pub(super) fn release_rejected_piece(&mut self, piece: u64) {
@@ -249,12 +287,13 @@ impl Continuity {
         self.requested_at.remove(&piece);
     }
 
-    /// While the startup decision withholds output, completed pieces cannot drain, so the
-    /// scheduler must remember them (#521); otherwise use the ordinary completion path.
+    /// A completed piece the reassembler holds cannot drain while the cursor waits on an
+    /// earlier one (or the startup decision withholds output, #521), so the scheduler must
+    /// remember it or it is requested again on every turn.
     /// Only a piece the reassembler actually holds is remembered: a receipt count that
     /// reached the chunk total without assembling the piece must stay requestable.
     pub(super) fn complete_scheduled(&mut self, piece: u64) {
-        if self.startup_deadline.is_some() && self.reasm.ready_piece(piece).is_some() {
+        if self.reasm.ready_piece(piece).is_some() {
             self.scheduler.on_complete_withheld(piece);
         } else {
             self.scheduler.on_complete(piece);
@@ -561,4 +600,35 @@ fn slice_credit(
             (start < end).then(|| (start - range.start..end - range.start, credit.clone()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod min_resumable_max_tests {
+    use super::*;
+
+    fn window(max_piece: i64) -> WireLivePosition {
+        WireLivePosition {
+            min_piece: 0,
+            max_piece,
+            position: -1,
+            distance_from_source: 1,
+        }
+    }
+
+    /// The floor the listener uses must be exactly the edge of what the pool accepts.
+    #[test]
+    fn floor_matches_window_can_resume() {
+        for (next_needed, head) in [(100, 120), (121, 120), (120, 120), (5, 5)] {
+            let cursor = ResumeCursor { next_needed, head };
+            let floor = cursor.min_resumable_max();
+            assert!(
+                cursor.window_can_resume(&window(floor)),
+                "{next_needed}/{head}"
+            );
+            assert!(
+                !cursor.window_can_resume(&window(floor - 1)),
+                "{next_needed}/{head}"
+            );
+        }
+    }
 }

@@ -362,6 +362,58 @@ pub async fn open(
     open_pinned(url, addr, limits, cancel, AttemptOptions::default()).await
 }
 
+/// Like [`open`], but follows up to `max_redirects` redirects, each target re-admitted with
+/// [`FetchUrl::parse_source`] under `policy` and re-resolved (so a redirect can never reach a
+/// destination `policy` forbids), sending `user_agent`. Returns the body and the final URL,
+/// against which relative references (HLS segments) must be resolved.
+pub async fn open_following(
+    url: &FetchUrl,
+    policy: FetchPolicy,
+    limits: FetchLimits,
+    cancel: watch::Receiver<bool>,
+    user_agent: &'static str,
+    max_redirects: u8,
+) -> Result<(GuardedBody, FetchUrl), FetchError> {
+    let mut current = url.clone();
+    for _ in 0..=max_redirects {
+        let host = normalized_host(&current.0)?;
+        let port = current
+            .0
+            .port_or_known_default()
+            .ok_or(FetchError::NoPort)?;
+        let addr = resolve_addr(host, port, policy, cancel.clone()).await?;
+        let options = AttemptOptions {
+            policy,
+            user_agent: Some(user_agent),
+            accept_redirect: true,
+            ..AttemptOptions::default()
+        };
+        let body = open_pinned(&current, addr, limits, cancel.clone(), options).await?;
+        let location = body
+            .response
+            .as_ref()
+            .filter(|r| r.status().is_redirection())
+            .map(|r| {
+                r.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            });
+        match location {
+            None => return Ok((body, current)),
+            Some(None) => return Err(FetchError::RedirectRejected),
+            Some(Some(target)) => {
+                let joined = current
+                    .0
+                    .join(&target)
+                    .map_err(|_| FetchError::RedirectRejected)?;
+                current = FetchUrl::parse_source(joined.as_str(), policy)?;
+            }
+        }
+    }
+    Err(FetchError::RedirectRejected)
+}
+
 #[derive(Default)]
 struct AttemptOptions {
     resource: bool,
@@ -370,6 +422,10 @@ struct AttemptOptions {
     deadline: Option<tokio::time::Instant>,
     pool: Option<ResourceClientPool>,
     policy: FetchPolicy,
+    /// Sent as `User-Agent` when set (some HLS origins refuse library agents).
+    user_agent: Option<&'static str>,
+    /// Hand a 3xx back to the caller instead of failing (see [`open_following`]).
+    accept_redirect: bool,
     #[cfg(test)]
     tls_root: Option<Vec<u8>>,
 }
@@ -433,6 +489,9 @@ async fn open_pinned(
     if let Some(range) = options.range.as_deref() {
         request = request.header(reqwest::header::RANGE, range);
     }
+    if let Some(agent) = options.user_agent {
+        request = request.header(reqwest::header::USER_AGENT, agent);
+    }
     let response = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => return Err(FetchError::Cancelled),
@@ -441,7 +500,9 @@ async fn open_pinned(
                 .map_err(classify_open_error)?
         }
     };
-    if options.resource {
+    if options.accept_redirect && response.status().is_redirection() {
+        // The caller re-admits the target under its own policy before following it.
+    } else if options.resource {
         if options.playlist {
             resource::validate_playlist_response(&response)?;
         } else {

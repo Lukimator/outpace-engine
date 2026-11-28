@@ -39,6 +39,7 @@ pub mod healthcheck;
 pub mod history;
 pub mod hls;
 pub mod hls_audio;
+pub mod hls_ts;
 pub mod http;
 mod live_stats;
 pub mod local_descriptors;

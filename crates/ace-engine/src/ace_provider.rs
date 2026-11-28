@@ -686,6 +686,7 @@ impl StreamProvider for AceProvider {
             opening.elapsed().as_millis()
         );
         progress.resolved();
+        ace_swarm::startup_trace::begin(id, info.infohash);
 
         // Only a direct start under `OUTPACE_PROXY_MODE=fallback` can be retried, so only
         // then is the resolved info kept for a second attempt.
