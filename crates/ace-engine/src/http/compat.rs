@@ -1124,10 +1124,20 @@ pub(super) async fn resolve_ace_selection(
         && asked_infohash
         && selection.hls_origin.is_none()
         && !s.peer_policy.is_private()
+        && !known_swarm(&selection.playback_id)
     {
-        if let Err(ace_swarm::resolve::ResolveError::HlsOrigin(origin)) =
-            ace_swarm::resolve::resolve_infohash_via_catalog(&selection.playback_id).await
-        {
+        let lookup = ace_swarm::resolve::resolve_infohash_via_catalog(&selection.playback_id).await;
+        if let Ok(info) = &lookup {
+            // A plain swarm: keep the verified descriptor so playback does not ask the catalog
+            // again, and skip this check for the same infohash for a while.
+            if infohash_hex(&info.infohash).eq_ignore_ascii_case(&selection.playback_id) {
+                if let Some(network) = network.as_deref() {
+                    s.manager.remember_live_descriptor(network, info);
+                }
+                remember_swarm(&selection.playback_id);
+            }
+        }
+        if let Err(ace_swarm::resolve::ResolveError::HlsOrigin(origin)) = lookup {
             // Seen live: the origin is `http://127.0.0.1:6878/ace/manifest.m3u8?infohash=<swarm>`,
             // i.e. "the broadcaster's own local Ace engine". The official engine plays that swarm;
             // a loopback URL is useless to any player, so do the same.
@@ -1186,6 +1196,35 @@ pub(super) async fn ace_hls_as_ts_ctl(Path(token): Path<String>) -> Response {
         "error": null
     }))
     .into_response()
+}
+
+/// Infohashes the catalog recently confirmed as plain swarms, so a client zapping back and
+/// forth does not pay the up-front HLS-origin check each time. Bounded and short-lived.
+const KNOWN_SWARM_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const KNOWN_SWARM_MAX: usize = 256;
+
+fn known_swarms() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    KNOWN.get_or_init(Default::default)
+}
+
+fn known_swarm(infohash: &str) -> bool {
+    let key = infohash.to_ascii_lowercase();
+    known_swarms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|at| at.elapsed() < KNOWN_SWARM_TTL)
+}
+
+fn remember_swarm(infohash: &str) {
+    let mut known = known_swarms().lock().unwrap_or_else(|e| e.into_inner());
+    known.retain(|_, at| at.elapsed() < KNOWN_SWARM_TTL);
+    if known.len() >= KNOWN_SWARM_MAX {
+        return;
+    }
+    known.insert(infohash.to_ascii_lowercase(), Instant::now());
 }
 
 #[derive(Debug, PartialEq, Eq)]
